@@ -16,7 +16,9 @@ import {
   CheckCircle2,
   RefreshCw,
   Zap,
-  Globe
+  Globe,
+  Settings,
+  FolderTree
 } from 'lucide-react';
 
 interface LogEntry {
@@ -34,16 +36,31 @@ export default function App() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [serverStatus, setServerStatus] = useState<any>({ status: 'online' });
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const sseUrl = `${origin}/sse`;
-  const mcpUrl = `${origin}/mcp`;
-  const helloRestUrl = `${origin}/hello`;
+  // Domain & Subdirectory configuration
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://www.domain.com';
+  const detectedSubpath = typeof window !== 'undefined' && window.location.pathname.startsWith('/mcp-server')
+    ? '/mcp-server'
+    : '/mcp-server';
+
+  // Base URL state: defaults to user's domain/mcp-server or current host/mcp-server
+  const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const activeBaseUrl = (customBaseUrl.trim() || `${origin}${detectedSubpath}`).replace(/\/+$/, '');
+
+  const sseUrl = `${activeBaseUrl}/sse`;
+  const mcpUrl = `${activeBaseUrl}/mcp`;
+  const messagesUrl = `${activeBaseUrl}/messages`;
+  const helloRestUrl = `${activeBaseUrl}/hello`;
+
+  // Fetch status and logs using relative path based on actual window location
+  const currentPathPrefix = typeof window !== 'undefined' && window.location.pathname.startsWith('/mcp-server')
+    ? '/mcp-server'
+    : '';
 
   const fetchStatusAndLogs = async () => {
     try {
       const [resStatus, resLogs] = await Promise.all([
-        fetch('/api/status').catch(() => null),
-        fetch('/api/logs').catch(() => null),
+        fetch(`${currentPathPrefix}/api/status`).catch(() => null),
+        fetch(`${currentPathPrefix}/api/logs`).catch(() => null),
       ]);
       if (resStatus && resStatus.ok) {
         setServerStatus(await resStatus.json());
@@ -52,7 +69,7 @@ export default function App() {
         setLogs(await resLogs.json());
       }
     } catch {
-      // ignore transient polling errors
+      // ignore
     }
   };
 
@@ -71,7 +88,7 @@ export default function App() {
   const handleCallHello = async () => {
     setCalling(true);
     try {
-      const res = await fetch('/api/test-hello', {
+      const res = await fetch(`${currentPathPrefix}/api/test-hello`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(nameParam.trim() ? { name: nameParam.trim() } : {}),
@@ -99,17 +116,6 @@ export default function App() {
     2
   );
 
-  const geminiConfig = JSON.stringify(
-    {
-      name: "hello-server",
-      transport: "sse",
-      url: sseUrl,
-      httpFallback: mcpUrl,
-    },
-    null,
-    2
-  );
-
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white flex flex-col justify-between">
       {/* Top Bar */}
@@ -126,8 +132,12 @@ export default function App() {
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   Online
                 </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-mono bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
+                  <FolderTree className="w-3 h-3" />
+                  /mcp-server
+                </span>
               </div>
-              <p className="text-xs text-slate-400">Model Context Protocol • 1 Tool: <code className="text-indigo-300 font-mono">hello</code> • Claude & Gemini Ready</p>
+              <p className="text-xs text-slate-400">Subdirectory-aware • 1 Tool: <code className="text-indigo-300 font-mono">hello</code> • Gemini & Claude Ready</p>
             </div>
           </div>
 
@@ -140,6 +150,47 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-8 space-y-6">
+        {/* Deployment Subdirectory Banner / URL Configurator */}
+        <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-5 shadow-lg">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
+            <div className="flex items-center gap-2">
+              <Globe className="w-4 h-4 text-indigo-400" />
+              <h2 className="text-sm font-semibold text-white">Deployment Subdirectory Target</h2>
+            </div>
+            <span className="text-xs text-slate-400 font-mono">
+              Base: <code className="text-emerald-400 font-semibold">{activeBaseUrl}</code>
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-400 mb-3">
+            Both the backend and frontend are configured for the <code className="text-indigo-300 font-mono">/mcp-server</code> subdirectory. Enter your production domain below to generate exact connector URLs:
+          </p>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <div className="relative flex-1">
+              <input
+                type="text"
+                value={customBaseUrl}
+                onChange={(e) => setCustomBaseUrl(e.target.value)}
+                placeholder="e.g. https://www.domain.com/mcp-server"
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs font-mono text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <button
+              onClick={() => setCustomBaseUrl('https://www.domain.com/mcp-server')}
+              className="text-xs bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 px-3 py-2 rounded-xl transition-all whitespace-nowrap"
+            >
+              Set domain.com/mcp-server
+            </button>
+            <button
+              onClick={() => setCustomBaseUrl(`${origin}/mcp-server`)}
+              className="text-xs bg-slate-950 hover:bg-slate-800 text-slate-300 border border-slate-800 px-3 py-2 rounded-xl transition-all whitespace-nowrap"
+            >
+              Use Current Host
+            </button>
+          </div>
+        </section>
+
         {/* Interactive Tool Caller Card */}
         <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
@@ -220,20 +271,20 @@ export default function App() {
                 </button>
               </div>
               <p className="text-xs text-slate-400 mb-3">
-                Add to your <code className="text-indigo-300">claude_desktop_config.json</code>:
+                Paste into your <code className="text-indigo-300">claude_desktop_config.json</code>:
               </p>
               <pre className="bg-slate-950 p-3.5 rounded-xl text-xs font-mono text-indigo-200 overflow-x-auto border border-slate-800/80">
                 {claudeDesktopConfig}
               </pre>
             </div>
 
-            <div className="mt-4 pt-3 border-t border-slate-800/60 flex items-center justify-between text-xs">
-              <span className="text-slate-400 font-mono">SSE: {sseUrl}</span>
+            <div className="mt-4 pt-3 border-t border-slate-800/60 flex items-center justify-between text-xs font-mono">
+              <span className="text-slate-400 truncate">SSE: {sseUrl}</span>
               <button
                 onClick={() => handleCopy(sseUrl, 'sse')}
-                className="text-indigo-400 hover:text-indigo-300 ml-2"
+                className="text-indigo-400 hover:text-indigo-300 ml-2 shrink-0"
               >
-                {copiedKey === 'sse' ? 'Copied' : 'Copy URL'}
+                {copiedKey === 'sse' ? 'Copied' : 'Copy'}
               </button>
             </div>
           </div>
@@ -251,11 +302,11 @@ export default function App() {
                   className="text-xs bg-slate-950 hover:bg-slate-800 text-slate-300 px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1 transition-all"
                 >
                   {copiedKey === 'gemini-url' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedKey === 'gemini-url' ? 'Copied!' : 'Copy SSE URL'}</span>
+                  <span>{copiedKey === 'gemini-url' ? 'Copied!' : 'Copy SSE'}</span>
                 </button>
               </div>
               <p className="text-xs text-slate-400 mb-3">
-                Connect via Server-Sent Events (SSE) or stateless JSON-RPC:
+                All endpoints configured for <code className="text-indigo-300">/mcp-server</code>:
               </p>
               <div className="space-y-2">
                 <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
@@ -263,7 +314,7 @@ export default function App() {
                   <button onClick={() => handleCopy(sseUrl, 'sse2')} className="text-indigo-400 hover:text-indigo-300 shrink-0 ml-2">Copy</button>
                 </div>
                 <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
-                  <span className="text-slate-400 truncate">JSON-RPC: <span className="text-amber-300">{mcpUrl}</span></span>
+                  <span className="text-slate-400 truncate">POST: <span className="text-amber-300">{mcpUrl}</span></span>
                   <button onClick={() => handleCopy(mcpUrl, 'mcp')} className="text-indigo-400 hover:text-indigo-300 shrink-0 ml-2">Copy</button>
                 </div>
                 <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
@@ -275,7 +326,7 @@ export default function App() {
 
             <div className="mt-4 pt-3 border-t border-slate-800/60 text-xs text-slate-400 flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Full CORS & Keep-Alive Enabled</span>
+              <span>Messages callback automatically routed to /mcp-server/messages</span>
             </div>
           </div>
         </section>
@@ -330,7 +381,7 @@ export default function App() {
 
       {/* Footer */}
       <footer className="border-t border-slate-900 py-4 px-6 text-center text-xs text-slate-500">
-        MCP Server • Tool: hello • Responds: hello
+        MCP Server • Tool: hello • Responds: hello • Subdirectory: /mcp-server
       </footer>
     </div>
   );
