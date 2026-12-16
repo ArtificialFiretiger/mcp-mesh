@@ -28,14 +28,14 @@ function addLog(type: LogEntry['type'], details: any) {
     details,
   };
   requestLogs.unshift(entry);
-  if (requestLogs.length > 100) requestLogs.pop();
+  if (requestLogs.length > 50) requestLogs.pop();
 }
 
 async function createServer() {
   const app = express();
   app.use(express.json());
 
-  // CORS middleware for external MCP connectors (Gemini & Claude)
+  // Global CORS headers for Claude, Gemini, and external MCP clients
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -46,10 +46,11 @@ async function createServer() {
     next();
   });
 
+  // Create MCP Server with single tool: hello
   const mcpServer = new Server(
     {
       name: "mcp-hello-server",
-      version: "1.2.0",
+      version: "1.0.0",
     },
     {
       capabilities: {
@@ -60,172 +61,89 @@ async function createServer() {
 
   const toolsList = [
     {
-      name: "generate_3d_mesh",
-      description: "Generates procedural 3D mesh models (box, sphere, torus, cylinder, cone) using JavaScript 3D parameters.",
+      name: "hello",
+      description: "Returns a friendly hello response.",
       inputSchema: {
         type: "object",
         properties: {
-          shape: { type: "string", enum: ["box", "sphere", "torus", "cylinder", "cone"], description: "3D shape type" },
-          size: { type: "number", description: "Scale or dimension (default: 2)" },
-          segments: { type: "number", description: "Detail level / segments (default: 16)" },
-          color: { type: "string", description: "Hex color code" }
+          name: {
+            type: "string",
+            description: "Optional name to say hello to",
+          },
         },
-        required: ["shape"]
-      }
+      },
     },
-    {
-      name: "modify_mesh_vertices",
-      description: "Adjusts vertices of a 3D mesh (displacement, scaling, translation, noise).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          operation: { type: "string", enum: ["displace", "scale", "translate", "noise"], description: "Vertex adjustment operation" },
-          amount: { type: "number", description: "Intensity or factor of adjustment" },
-          axis: { type: "string", enum: ["x", "y", "z", "all"], description: "Target axis" }
-        },
-        required: ["operation", "amount"]
-      }
-    },
-    {
-      name: "mesh_boolean",
-      description: "Performs CSG boolean operations on meshes (add/union, subtract/difference, intersect, delete).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          operation: { type: "string", enum: ["union", "subtract", "intersect", "delete"], description: "Boolean operation" },
-          targetShape: { type: "string", enum: ["box", "sphere", "cylinder"], description: "Secondary shape for boolean op" }
-        },
-        required: ["operation"]
-      }
-    },
-    {
-      name: "split_mesh",
-      description: "Splits a 3D mesh along a cutting plane (X, Y, or Z axis at a specific offset).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          axis: { type: "string", enum: ["x", "y", "z"], description: "Cutting axis" },
-          offset: { type: "number", description: "Offset along axis (-5 to 5)" }
-        },
-        required: ["axis", "offset"]
-      }
-    },
-    {
-      name: "say_hello",
-      description: "Takes a name parameter and returns a friendly greeting.",
-      inputSchema: {
-        type: "object",
-        properties: { name: { type: "string" } },
-        required: ["name"]
-      }
-    },
-    {
-      name: "get_current_time",
-      description: "Returns current server time.",
-      inputSchema: { type: "object", properties: {} }
-    },
-    {
-      name: "calculate",
-      description: "Performs basic arithmetic calculations.",
-      inputSchema: {
-        type: "object",
-        properties: { expression: { type: "string" } },
-        required: ["expression"]
-      }
-    }
   ];
 
+  // MCP List Tools Handler
   mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
     addLog('request', { method: 'tools/list' });
     return { tools: toolsList };
   });
 
-  const handleToolExecution = async (name: string, args: any) => {
-    addLog('tool_call', { name, args });
-    if (name === "say_hello") {
-      const personName = (args?.name as string) || "Friend";
-      return { content: [{ type: "text", text: `Hello, ${personName}! Welcome to the MCP 3D Modeller Server. 👋` }] };
-    } else if (name === "get_current_time") {
-      const now = new Date();
-      return { content: [{ type: "text", text: `Current server time: ${now.toUTCString()}` }] };
-    } else if (name === "calculate") {
-      const expr = (args?.expression as string) || "0";
-      const sanitized = expr.replace(/[^0-9+\-*/().]/g, "");
-      const result = Function(`return (${sanitized})`)();
-      return { content: [{ type: "text", text: `Result of ${expr} = ${result}` }] };
-    } else if (name === "generate_3d_mesh") {
-      const shape = (args?.shape as string) || "box";
-      const size = Number(args?.size) || 2;
-      const segments = Number(args?.segments) || 16;
-      const color = (args?.color as string) || "#4f46e5";
-      return {
-        content: [{ type: "text", text: `Generated 3D Mesh: Shape=${shape.toUpperCase()}, Size=${size}, Segments=${segments}, Color=${color}. Mesh topology updated successfully.` }]
-      };
-    } else if (name === "modify_mesh_vertices") {
-      const operation = (args?.operation as string) || "displace";
-      const amount = Number(args?.amount) || 1;
-      const axis = (args?.axis as string) || "all";
-      return {
-        content: [{ type: "text", text: `Vertex Adjustment Applied: Operation=${operation.toUpperCase()}, Amount=${amount}, Axis=${axis.toUpperCase()}. Vertices repositioned and normals recalculated.` }]
-      };
-    } else if (name === "mesh_boolean") {
-      const operation = (args?.operation as string) || "union";
-      const targetShape = (args?.targetShape as string) || "sphere";
-      return {
-        content: [{ type: "text", text: `Mesh Boolean Operation Executed: Type=${operation.toUpperCase()}, Target Shape=${targetShape.toUpperCase()}. CSG boolean evaluated with clean manifold geometry.` }]
-      };
-    } else if (name === "split_mesh") {
-      const axis = (args?.axis as string) || "x";
-      const offset = Number(args?.offset) || 0;
-      return {
-        content: [{ type: "text", text: `Mesh Split Executed: Cutting plane along ${axis.toUpperCase()}-axis at offset ${offset}. Result split into 2 separate sub-meshes.` }]
-      };
-    }
-    throw new Error(`Unknown tool: ${name}`);
+  // Core execution helper for the 'hello' tool
+  const executeHelloTool = (args: any) => {
+    const rawName = args?.name ? String(args.name).trim() : '';
+    const responseText = rawName ? `hello, ${rawName}!` : `hello`;
+    return {
+      content: [
+        {
+          type: "text",
+          text: responseText,
+        },
+      ],
+    };
   };
 
+  // MCP Call Tool Handler
   mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
-    try {
-      return await handleToolExecution(name, args);
-    } catch (error: any) {
-      addLog('error', { tool: name, error: error.message });
-      return {
-        content: [{ type: "text", text: `Error executing tool ${name}: ${error.message}` }],
-        isError: true,
-      };
+    addLog('tool_call', { name, args });
+
+    if (name === "hello" || name === "say_hello") {
+      return executeHelloTool(args);
     }
+
+    throw new Error(`Tool not found: ${name}. This MCP server supports tool: hello`);
   });
 
+  // SSE Transport (Claude Desktop and SSE-based Gemini connectors)
   const sseTransports = new Map<string, SSEServerTransport>();
 
-  app.get("/api/mcp/sse", async (req, res) => {
-    addLog('connection', { ip: req.ip, agent: req.headers['user-agent'] });
+  const handleSseConnection = async (req: express.Request, res: express.Response) => {
+    addLog('connection', { ip: req.ip, userAgent: req.headers['user-agent'] });
+
+    res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
 
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.headers['x-forwarded-host'] || req.get('host');
-    const absoluteMessagesUrl = `${protocol}://${host}/api/mcp/messages`;
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+    const host = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
+    const absoluteMessagesUrl = `${protocol}://${host}/messages`;
 
     const transport = new SSEServerTransport(absoluteMessagesUrl, res);
     sseTransports.set(transport.sessionId, transport);
 
-    const heartbeat = setInterval(() => {
-      try { res.write(': ping\n\n'); } catch (e) { clearInterval(heartbeat); }
+    // Keep-alive heartbeat every 10 seconds to avoid Cloud Run / proxy timeouts
+    const pingInterval = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(pingInterval);
+      }
     }, 10000);
 
     transport.onclose = () => {
-      clearInterval(heartbeat);
+      clearInterval(pingInterval);
       sseTransports.delete(transport.sessionId);
       addLog('disconnection', { sessionId: transport.sessionId });
     };
 
     await mcpServer.connect(transport);
-  });
+  };
 
-  app.post("/api/mcp/messages", async (req, res) => {
+  const handleSseMessages = async (req: express.Request, res: express.Response) => {
     const sessionId = req.query.sessionId as string;
     const transport = sseTransports.get(sessionId);
     if (transport) {
@@ -233,88 +151,143 @@ async function createServer() {
     } else {
       res.status(404).json({ error: "Session not found" });
     }
-  });
+  };
 
-  app.get("/api/mcp", (req, res) => {
-    res.json({
-      name: "mcp-hello-server",
-      version: "1.2.0",
-      protocol: "mcp",
-      tools: toolsList
-    });
-  });
+  // Support standard /sse & /messages as well as /api/mcp/sse & /api/mcp/messages
+  app.get("/sse", handleSseConnection);
+  app.get("/api/mcp/sse", handleSseConnection);
+  app.post("/messages", handleSseMessages);
+  app.post("/api/mcp/messages", handleSseMessages);
 
-  app.post("/api/mcp", async (req, res) => {
+  // Stateless Direct HTTP JSON-RPC (for Gemini MCP connectors or direct HTTP clients)
+  const handleJsonRpc = async (req: express.Request, res: express.Response) => {
     const body = req.body;
-    addLog('request', { transport: 'http_json_rpc', body });
+    addLog('request', { transport: 'json_rpc', body });
 
-    const handleSingleRequest = async (reqObj: any) => {
-      const { jsonrpc, id, method, params } = reqObj || {};
+    const processSingleRpc = (rpcReq: any) => {
+      const { jsonrpc, id, method, params } = rpcReq || {};
+
       if (method === "initialize") {
         return {
-          jsonrpc: "2.0", id: id ?? 1,
-          result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mcp-hello-server", version: "1.2.0" } }
+          jsonrpc: "2.0",
+          id: id ?? 1,
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: { tools: {} },
+            serverInfo: { name: "mcp-hello-server", version: "1.0.0" },
+          },
         };
       }
-      if (method === "notifications/initialized" || method === "initialized") return null;
-      if (method === "ping") return { jsonrpc: "2.0", id: id ?? 1, result: {} };
-      if (method === "tools/list") return { jsonrpc: "2.0", id: id ?? 1, result: { tools: toolsList } };
+
+      if (method === "notifications/initialized" || method === "initialized") {
+        return null;
+      }
+
+      if (method === "ping") {
+        return { jsonrpc: "2.0", id: id ?? 1, result: {} };
+      }
+
+      if (method === "tools/list") {
+        return {
+          jsonrpc: "2.0",
+          id: id ?? 1,
+          result: { tools: toolsList },
+        };
+      }
+
       if (method === "tools/call") {
         const toolName = params?.name;
-        const toolArgs = params?.arguments || params;
-        try {
-          const result = await handleToolExecution(toolName, toolArgs);
-          return { jsonrpc: "2.0", id: id ?? 1, result };
-        } catch (err: any) {
-          return { jsonrpc: "2.0", id: id ?? 1, error: { code: -32603, message: err.message } };
+        const toolArgs = params?.arguments || {};
+        if (toolName === "hello" || toolName === "say_hello") {
+          return {
+            jsonrpc: "2.0",
+            id: id ?? 1,
+            result: executeHelloTool(toolArgs),
+          };
         }
+        return {
+          jsonrpc: "2.0",
+          id: id ?? 1,
+          error: { code: -32601, message: `Tool not found: ${toolName}` },
+        };
       }
-      return { jsonrpc: "2.0", id: id ?? 1, error: { code: -32601, message: `Method not found: ${method}` } };
+
+      return {
+        jsonrpc: "2.0",
+        id: id ?? 1,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      };
     };
 
     if (Array.isArray(body)) {
-      const responses = [];
-      for (const item of body) {
-        const resp = await handleSingleRequest(item);
-        if (resp) responses.push(resp);
-      }
+      const responses = body.map(processSingleRpc).filter(Boolean);
       return res.json(responses);
     } else {
-      const resp = await handleSingleRequest(body);
+      const resp = processSingleRpc(body);
       if (!resp) return res.status(200).send();
       return res.json(resp);
     }
+  };
+
+  app.post("/mcp", handleJsonRpc);
+  app.post("/api/mcp", handleJsonRpc);
+
+  // Direct REST API call "hello" responding "hello"
+  app.get("/hello", (req, res) => {
+    const name = req.query.name ? String(req.query.name).trim() : '';
+    const text = name ? `hello, ${name}!` : `hello`;
+    res.json({ message: text, response: text });
   });
 
+  app.post("/hello", (req, res) => {
+    const name = req.body?.name ? String(req.body.name).trim() : '';
+    const text = name ? `hello, ${name}!` : `hello`;
+    res.json({ message: text, response: text });
+  });
+
+  // REST API status & test endpoints for web UI
   app.get("/api/status", (req, res) => {
-    res.json({ status: "online", serverName: "mcp-hello-server", version: "1.2.0", activeConnections: sseTransports.size, toolsCount: toolsList.length });
+    res.json({
+      status: "online",
+      serverName: "mcp-hello-server",
+      version: "1.0.0",
+      tool: "hello",
+      activeSseConnections: sseTransports.size,
+    });
   });
 
   app.get("/api/logs", (req, res) => {
     res.json(requestLogs);
   });
 
-  app.post("/api/tools/execute", async (req, res) => {
-    const { name, arguments: args } = req.body;
-    try {
-      const result = await handleToolExecution(name, args);
-      const textOutput = result.content?.[0]?.text || JSON.stringify(result);
-      res.json({ result: textOutput });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+  app.post("/api/test-hello", (req, res) => {
+    const result = executeHelloTool(req.body);
+    addLog('tool_call', { source: 'dashboard_test', args: req.body });
+    res.json({
+      result: result.content[0].text,
+      raw: result,
+    });
   });
 
+  // Frontend integration: Vite middleware in dev or static files in production
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (req, res) => { res.sendFile(path.resolve(__dirname, 'dist', 'index.html')); });
+    app.get('*', (req, res) => {
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    });
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`> MCP Server running on http://localhost:${PORT}`);
+    console.log(`> Basic MCP Server running on port ${PORT}`);
+    console.log(`> SSE Endpoint: /sse or /api/mcp/sse`);
+    console.log(`> JSON-RPC Endpoint: /mcp or /api/mcp`);
+    console.log(`> Tool: hello`);
   });
 }
 

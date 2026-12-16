@@ -2,204 +2,335 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
- 
-import React, { useState } from 'react';
+
+import React, { useState, useEffect } from 'react';
 import {
-  Globe2,
-  Sparkles,
+  Server,
+  Play,
   Copy,
   Check,
-  Heart,
+  Terminal,
+  Sparkles,
+  Bot,
+  Activity,
+  CheckCircle2,
   RefreshCw,
-  Sun,
-  Moon,
-  MessageCircle
+  Zap,
+  Globe
 } from 'lucide-react';
 
-interface Greeting {
-  language: string;
-  native: string;
-  flag: string;
-  text: (name: string) => string;
+interface LogEntry {
+  id: string;
+  timestamp: string;
+  type: 'connection' | 'disconnection' | 'tool_call' | 'request' | 'error';
+  details: any;
 }
 
-const GREETINGS: Greeting[] = [
-  { language: 'English', native: 'English', flag: '🇬🇧', text: (name) => `Hello, ${name}!` },
-  { language: 'Spanish', native: 'Español', flag: '🇪🇸', text: (name) => `¡Hola, ${name}!` },
-  { language: 'French', native: 'Français', flag: '🇫🇷', text: (name) => `Bonjour, ${name} !` },
-  { language: 'Japanese', native: '日本語', flag: '🇯🇵', text: (name) => `こんにちは、${name}さん！` },
-  { language: 'German', native: 'Deutsch', flag: '🇩🇪', text: (name) => `Hallo, ${name}!` },
-  { language: 'Italian', native: 'Italiano', flag: '🇮🇹', text: (name) => `Ciao, ${name}!` },
-  { language: 'Portuguese', native: 'Português', flag: '🇧🇷', text: (name) => `Olá, ${name}!` },
-  { language: 'Hindi', native: 'हिन्दी', flag: '🇮🇳', text: (name) => `नमस्ते, ${name}!` },
-  { language: 'Korean', native: '한국어', flag: '🇰🇷', text: (name) => `안녕하세요, ${name}!` },
-  { language: 'Arabic', native: 'العربية', flag: '🇸🇦', text: (name) => `مرحباً يا ${name}!` },
-];
-
 export default function App() {
-  const [name, setName] = useState('World');
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [copied, setCopied] = useState(false);
-  const [likes, setLikes] = useState(0);
-  const [isDark, setIsDark] = useState(true);
+  const [nameParam, setNameParam] = useState('');
+  const [calling, setCalling] = useState(false);
+  const [responseOutput, setResponseOutput] = useState<string | null>(null);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [serverStatus, setServerStatus] = useState<any>({ status: 'online' });
 
-  const currentGreeting = GREETINGS[currentIndex];
-  const greetingText = currentGreeting.text(name.trim() || 'World');
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const sseUrl = `${origin}/sse`;
+  const mcpUrl = `${origin}/mcp`;
+  const helloRestUrl = `${origin}/hello`;
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(greetingText);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const fetchStatusAndLogs = async () => {
+    try {
+      const [resStatus, resLogs] = await Promise.all([
+        fetch('/api/status').catch(() => null),
+        fetch('/api/logs').catch(() => null),
+      ]);
+      if (resStatus && resStatus.ok) {
+        setServerStatus(await resStatus.json());
+      }
+      if (resLogs && resLogs.ok) {
+        setLogs(await resLogs.json());
+      }
+    } catch {
+      // ignore transient polling errors
+    }
   };
 
-  const handleRandom = () => {
-    const next = (currentIndex + 1) % GREETINGS.length;
-    setCurrentIndex(next);
+  useEffect(() => {
+    fetchStatusAndLogs();
+    const timer = setInterval(fetchStatusAndLogs, 2500);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleCopy = (text: string, key: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 2000);
   };
+
+  const handleCallHello = async () => {
+    setCalling(true);
+    try {
+      const res = await fetch('/api/test-hello', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nameParam.trim() ? { name: nameParam.trim() } : {}),
+      });
+      const data = await res.json();
+      setResponseOutput(data.result || 'hello');
+    } catch (err: any) {
+      setResponseOutput(`Error: ${err.message}`);
+    } finally {
+      setCalling(false);
+      fetchStatusAndLogs();
+    }
+  };
+
+  const claudeDesktopConfig = JSON.stringify(
+    {
+      mcpServers: {
+        "hello-server": {
+          command: "npx",
+          args: ["-y", "mcp-sse-proxy", sseUrl],
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const geminiConfig = JSON.stringify(
+    {
+      name: "hello-server",
+      transport: "sse",
+      url: sseUrl,
+      httpFallback: mcpUrl,
+    },
+    null,
+    2
+  );
 
   return (
-    <div
-      className={`min-h-screen transition-colors duration-300 flex flex-col justify-between font-sans selection:bg-indigo-500 selection:text-white ${
-        isDark ? 'bg-slate-950 text-slate-100' : 'bg-slate-50 text-slate-900'
-      }`}
-    >
-      {/* Top Navbar */}
-      <header className={`border-b px-6 py-4 flex items-center justify-between backdrop-blur sticky top-0 z-50 ${
-        isDark ? 'border-slate-800/80 bg-slate-950/70' : 'border-slate-200/80 bg-white/70'
-      }`}>
-        <div className="flex items-center gap-2.5">
-          <div className="p-2 rounded-xl bg-gradient-to-tr from-indigo-500 to-violet-500 text-white shadow-lg shadow-indigo-500/20">
-            <Globe2 className="w-5 h-5" />
+    <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500 selection:text-white flex flex-col justify-between">
+      {/* Top Bar */}
+      <header className="border-b border-slate-800/80 bg-slate-900/60 backdrop-blur sticky top-0 z-50 px-6 py-4">
+        <div className="max-w-5xl mx-auto flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-indigo-400">
+              <Server className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-bold tracking-tight text-white">Basic MCP Server</h1>
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  Online
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">Model Context Protocol • 1 Tool: <code className="text-indigo-300 font-mono">hello</code> • Claude & Gemini Ready</p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-base font-bold tracking-tight">Hello World</h1>
-            <p className="text-xs opacity-60">Simple, friendly, and global</p>
-          </div>
-        </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setIsDark(!isDark)}
-            aria-label="Toggle theme"
-            className={`p-2 rounded-xl border transition-all ${
-              isDark
-                ? 'border-slate-800 bg-slate-900 text-slate-300 hover:text-white hover:border-slate-700'
-                : 'border-slate-200 bg-white text-slate-600 hover:text-black hover:border-slate-300 shadow-sm'
-            }`}
-          >
-            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
+          <div className="hidden sm:flex items-center gap-3 text-xs bg-slate-900 border border-slate-800 px-3 py-1.5 rounded-xl text-slate-400">
+            <Activity className="w-3.5 h-3.5 text-indigo-400" />
+            <span>SSE Connections: <strong className="text-white">{serverStatus?.activeSseConnections ?? 0}</strong></span>
+          </div>
         </div>
       </header>
 
-      {/* Hero / Main Greeting Card */}
-      <main className="flex-1 flex flex-col items-center justify-center p-6 max-w-4xl mx-auto w-full">
-        <div className="w-full flex flex-col items-center text-center space-y-8">
-          {/* Badge */}
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
-            <Sparkles className="w-3.5 h-3.5 animate-pulse" />
-            <span>{currentGreeting.flag} {currentGreeting.language} ({currentGreeting.native})</span>
-          </div>
-
-          {/* Big Greeting Display */}
-          <div className="relative py-4 px-2">
-            <h2 className="text-4xl sm:text-6xl md:text-7xl font-extrabold tracking-tight bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 bg-clip-text text-transparent drop-shadow-sm select-all">
-              {greetingText}
-            </h2>
-          </div>
-
-          {/* Action Row */}
-          <div className="flex flex-wrap items-center justify-center gap-3">
-            <button
-              onClick={handleCopy}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm transition-all border ${
-                isDark
-                  ? 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-200'
-                  : 'bg-white border-slate-200 hover:border-slate-300 text-slate-800 shadow-sm'
-              }`}
-            >
-              {copied ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
-              <span>{copied ? 'Copied!' : 'Copy Greeting'}</span>
-            </button>
-
-            <button
-              onClick={handleRandom}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm transition-all bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-600/25"
-            >
-              <RefreshCw className="w-4 h-4" />
-              <span>Next Language</span>
-            </button>
-
-            <button
-              onClick={() => setLikes(likes + 1)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-medium text-sm transition-all border ${
-                isDark
-                  ? 'bg-slate-900 border-slate-800 hover:border-rose-500/40 text-slate-200'
-                  : 'bg-white border-slate-200 hover:border-rose-300 text-slate-800 shadow-sm'
-              }`}
-            >
-              <Heart className={`w-4 h-4 ${likes > 0 ? 'text-rose-500 fill-rose-500' : 'text-slate-400'}`} />
-              <span>{likes > 0 ? `${likes} Smiles` : 'Send a Smile'}</span>
-            </button>
-          </div>
-
-          {/* Interactive Personalization Card */}
-          <div className={`mt-8 w-full max-w-md p-5 rounded-2xl border text-left space-y-4 ${
-            isDark ? 'bg-slate-900/60 border-slate-800/80' : 'bg-white border-slate-200 shadow-md'
-          }`}>
+      {/* Main Content */}
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-8 space-y-6">
+        {/* Interactive Tool Caller Card */}
+        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
             <div>
-              <label htmlFor="name-input" className="block text-xs font-semibold uppercase tracking-wider opacity-60 mb-1.5">
-                Personalize Greeting
+              <div className="flex items-center gap-2">
+                <Zap className="w-4 h-4 text-amber-400" />
+                <h2 className="text-lg font-semibold text-white">Tool: <code className="text-indigo-400 font-mono">hello</code></h2>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">Executes the single API call <code className="text-slate-300">hello</code> and responds with <code className="text-emerald-400 font-mono">"hello"</code>.</p>
+            </div>
+            <span className="text-xs font-mono bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-slate-400 self-start sm:self-auto">
+              tools/call hello
+            </span>
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800/80 rounded-xl p-4 space-y-4">
+            <div>
+              <label htmlFor="name-input" className="block text-xs font-mono text-slate-400 mb-1.5">
+                Parameter (optional): <span className="text-indigo-300">name</span>
               </label>
-              <div className="relative">
+              <div className="flex flex-col sm:flex-row gap-3">
                 <input
                   id="name-input"
                   type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Enter a name (e.g. World, Friend, Alex)..."
-                  className={`w-full px-3.5 py-2.5 rounded-xl text-sm border focus:outline-none focus:ring-2 focus:ring-indigo-500/50 transition-all ${
-                    isDark
-                      ? 'bg-slate-950 border-slate-800 text-white placeholder-slate-600'
-                      : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
-                  }`}
+                  value={nameParam}
+                  onChange={(e) => setNameParam(e.target.value)}
+                  placeholder="Optional name (leave blank for pure 'hello')..."
+                  className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                 />
+                <button
+                  onClick={handleCallHello}
+                  disabled={calling}
+                  className="px-6 py-2.5 rounded-xl font-medium text-sm transition-all bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/25 disabled:opacity-50"
+                >
+                  {calling ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current" />
+                  )}
+                  <span>Call hello</span>
+                </button>
               </div>
             </div>
 
-            {/* Language Quick Pills */}
-            <div>
-              <span className="block text-xs font-semibold uppercase tracking-wider opacity-60 mb-2">
-                Choose Language
-              </span>
-              <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto p-1">
-                {GREETINGS.map((item, idx) => (
-                  <button
-                    key={item.language}
-                    onClick={() => setCurrentIndex(idx)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
-                      currentIndex === idx
-                        ? 'bg-indigo-600 text-white shadow-sm'
-                        : isDark
-                        ? 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'
-                        : 'bg-slate-100 text-slate-700 hover:text-black border border-slate-200'
-                    }`}
-                  >
-                    <span>{item.flag}</span>
-                    <span>{item.language}</span>
-                  </button>
-                ))}
+            {/* Response Box */}
+            <div className="border-t border-slate-900 pt-3">
+              <span className="text-xs font-mono text-slate-500 block mb-1.5">Server Response:</span>
+              <div className="bg-slate-900 p-4 rounded-xl border border-slate-800/60 font-mono text-base flex items-center justify-between">
+                <span className={responseOutput ? "text-emerald-400 font-semibold" : "text-slate-500 italic"}>
+                  {responseOutput || 'Click "Call hello" above to invoke tool'}
+                </span>
+                {responseOutput && (
+                  <span className="text-xs px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-sans">
+                    200 OK
+                  </span>
+                )}
               </div>
             </div>
           </div>
-        </div>
+        </section>
+
+        {/* Connectors (Gemini & Claude) */}
+        <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          {/* Claude Desktop */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between shadow-xl">
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center gap-2">
+                  <Bot className="w-5 h-5 text-indigo-400" />
+                  <h3 className="font-semibold text-white">Claude Desktop Connector</h3>
+                </div>
+                <button
+                  onClick={() => handleCopy(claudeDesktopConfig, 'claude')}
+                  className="text-xs bg-slate-950 hover:bg-slate-800 text-slate-300 px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1 transition-all"
+                >
+                  {copiedKey === 'claude' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === 'claude' ? 'Copied!' : 'Copy Config'}</span>
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 mb-3">
+                Add to your <code className="text-indigo-300">claude_desktop_config.json</code>:
+              </p>
+              <pre className="bg-slate-950 p-3.5 rounded-xl text-xs font-mono text-indigo-200 overflow-x-auto border border-slate-800/80">
+                {claudeDesktopConfig}
+              </pre>
+            </div>
+
+            <div className="mt-4 pt-3 border-t border-slate-800/60 flex items-center justify-between text-xs">
+              <span className="text-slate-400 font-mono">SSE: {sseUrl}</span>
+              <button
+                onClick={() => handleCopy(sseUrl, 'sse')}
+                className="text-indigo-400 hover:text-indigo-300 ml-2"
+              >
+                {copiedKey === 'sse' ? 'Copied' : 'Copy URL'}
+              </button>
+            </div>
+          </div>
+
+          {/* Gemini Connector */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between shadow-xl">
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-5 h-5 text-amber-400" />
+                  <h3 className="font-semibold text-white">Gemini MCP Connector</h3>
+                </div>
+                <button
+                  onClick={() => handleCopy(sseUrl, 'gemini-url')}
+                  className="text-xs bg-slate-950 hover:bg-slate-800 text-slate-300 px-2.5 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1 transition-all"
+                >
+                  {copiedKey === 'gemini-url' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === 'gemini-url' ? 'Copied!' : 'Copy SSE URL'}</span>
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 mb-3">
+                Connect via Server-Sent Events (SSE) or stateless JSON-RPC:
+              </p>
+              <div className="space-y-2">
+                <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
+                  <span className="text-slate-400 truncate">SSE: <span className="text-amber-300">{sseUrl}</span></span>
+                  <button onClick={() => handleCopy(sseUrl, 'sse2')} className="text-indigo-400 hover:text-indigo-300 shrink-0 ml-2">Copy</button>
+                </div>
+                <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
+                  <span className="text-slate-400 truncate">JSON-RPC: <span className="text-amber-300">{mcpUrl}</span></span>
+                  <button onClick={() => handleCopy(mcpUrl, 'mcp')} className="text-indigo-400 hover:text-indigo-300 shrink-0 ml-2">Copy</button>
+                </div>
+                <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 text-xs font-mono flex items-center justify-between">
+                  <span className="text-slate-400 truncate">REST: <span className="text-emerald-300">{helloRestUrl}</span></span>
+                  <button onClick={() => handleCopy(helloRestUrl, 'rest')} className="text-indigo-400 hover:text-indigo-300 shrink-0 ml-2">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 pt-3 border-t border-slate-800/60 text-xs text-slate-400 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Full CORS & Keep-Alive Enabled</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Live Incoming Log Inspector */}
+        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl">
+          <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-indigo-400" />
+              <h3 className="text-sm font-semibold text-white">Live Activity & Incoming Calls</h3>
+            </div>
+            <button
+              onClick={fetchStatusAndLogs}
+              className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800/80 rounded-xl overflow-hidden font-mono text-xs max-h-48 overflow-y-auto">
+            {logs.length === 0 ? (
+              <div className="p-6 text-center text-slate-500">
+                No activity yet. Connect Claude or Gemini, or click "Call hello" above.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-900">
+                {logs.map((log) => (
+                  <div key={log.id} className="p-2.5 flex items-center justify-between gap-2 hover:bg-slate-900/40">
+                    <div className="flex items-center gap-2">
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] uppercase font-bold ${
+                        log.type === 'tool_call' ? 'bg-indigo-500/10 text-indigo-400 border border-indigo-500/20' :
+                        log.type === 'connection' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
+                        'bg-slate-800 text-slate-300'
+                      }`}>
+                        {log.type}
+                      </span>
+                      <span className="text-slate-300">
+                        {log.type === 'tool_call' ? `hello tool called` : JSON.stringify(log.details)}
+                      </span>
+                    </div>
+                    <span className="text-slate-500 text-[10px]">
+                      {new Date(log.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
       </main>
 
       {/* Footer */}
-      <footer className={`border-t py-4 px-6 text-center text-xs opacity-60 ${
-        isDark ? 'border-slate-900' : 'border-slate-200'
-      }`}>
-        <p>Built with React & Vite • Hello World</p>
+      <footer className="border-t border-slate-900 py-4 px-6 text-center text-xs text-slate-500">
+        MCP Server • Tool: hello • Responds: hello
       </footer>
     </div>
   );
