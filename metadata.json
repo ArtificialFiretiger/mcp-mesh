@@ -1,0 +1,8 @@
+{
+  "name": "MCP Server & Playground",
+  "description": "A fully functioning Model Context Protocol (MCP) server with the say_hello tool, supporting Claude and Gemini connectors with a live dashboard, SSE transport, and config generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
