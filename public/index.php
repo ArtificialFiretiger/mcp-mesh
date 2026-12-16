@@ -9,6 +9,9 @@
  * undo, list_snapshots, clear_scene, hello
  */
 
+// Prevent PHP warnings/notices from corrupting JSON or SSE responses
+@ini_set('display_errors', '0');
+
 // Global CORS headers
 header("Access-Control-Allow-Origin: *");
 header("Access-Control-Allow-Methods: GET, POST, OPTIONS, PUT, DELETE");
@@ -86,7 +89,8 @@ function getSceneObjects($sceneFile) {
 }
 
 function saveSceneObjects($sceneFile, $objects) {
-    @file_put_contents($sceneFile, json_encode($objects));
+    $arr = array_values(is_array($objects) ? $objects : []);
+    @file_put_contents($sceneFile, json_encode($arr));
 }
 
 function getSceneGroups($groupsFile) {
@@ -98,7 +102,8 @@ function getSceneGroups($groupsFile) {
 }
 
 function saveSceneGroups($groupsFile, $groups) {
-    @file_put_contents($groupsFile, json_encode($groups));
+    $arr = array_values(is_array($groups) ? $groups : []);
+    @file_put_contents($groupsFile, json_encode($arr));
 }
 
 function getSnapshots($snapshotsFile) {
@@ -110,7 +115,21 @@ function getSnapshots($snapshotsFile) {
 }
 
 function saveSnapshots($snapshotsFile, $snaps) {
-    @file_put_contents($snapshotsFile, json_encode($snaps));
+    $arr = array_values(is_array($snaps) ? $snaps : []);
+    @file_put_contents($snapshotsFile, json_encode($arr));
+}
+
+function formatPhpSnapshotsSummary($snaps) {
+    $out = [];
+    foreach ($snaps as $s) {
+        $out[] = [
+            'id' => $s['id'] ?? '',
+            'name' => $s['name'] ?? 'Snapshot',
+            'timestamp' => $s['timestamp'] ?? date('c'),
+            'count' => count($s['objects'] ?? [])
+        ];
+    }
+    return $out;
 }
 
 function pushUndoState($undoFile, $sceneFile, $groupsFile) {
@@ -381,13 +400,18 @@ function renderPhpScenePng($objects, $angle = 'isometric', $w = 640, $h = 480) {
 
             foreach ($faces as $face) {
                 $flatPts = [
-                    $face['pts'][0]['x'], $face['pts'][0]['y'],
-                    $face['pts'][1]['x'], $face['pts'][1]['y'],
-                    $face['pts'][2]['x'], $face['pts'][2]['y'],
-                    $face['pts'][3]['x'], $face['pts'][3]['y']
+                    intval($face['pts'][0]['x']), intval($face['pts'][0]['y']),
+                    intval($face['pts'][1]['x']), intval($face['pts'][1]['y']),
+                    intval($face['pts'][2]['x']), intval($face['pts'][2]['y']),
+                    intval($face['pts'][3]['x']), intval($face['pts'][3]['y'])
                 ];
-                imagefilledpolygon($im, $flatPts, $face['col']);
-                imagepolygon($im, $flatPts, $borderCol);
+                if (version_compare(PHP_VERSION, '8.1.0', '>=')) {
+                    @imagefilledpolygon($im, $flatPts, $face['col']);
+                    @imagepolygon($im, $flatPts, $borderCol);
+                } else {
+                    @imagefilledpolygon($im, $flatPts, 4, $face['col']);
+                    @imagepolygon($im, $flatPts, 4, $borderCol);
+                }
             }
 
             // Draw label
@@ -817,7 +841,7 @@ $toolsList = [
     ],
     [
         "name" => "save_snapshot",
-        "description" => "Save a named snapshot of the current 3D scene (e.g. 'before_antlers') to safely try experimental changes.",
+        "description" => "Save a named snapshot of the current 3D scene (e.g. 'before_antlers') to safely try experimental changes. Updates existing snapshot if name matches.",
         "inputSchema" => [
             "type" => "object",
             "properties" => [
@@ -828,13 +852,13 @@ $toolsList = [
     ],
     [
         "name" => "restore_snapshot",
-        "description" => "Restore the 3D scene from a previously saved snapshot.",
+        "description" => "Restore the 3D scene (objects and groups) from a previously saved snapshot by name or ID.",
         "inputSchema" => [
             "type" => "object",
             "properties" => [
-                "name" => ["type" => "string", "description" => "Snapshot label to restore"]
-            ],
-            "required" => ["name"]
+                "name" => ["type" => "string", "description" => "Snapshot label or ID to restore"],
+                "id" => ["type" => "string", "description" => "Optional snapshot ID (e.g. 'snap-...')"]
+            ]
         ]
     ],
     [
@@ -1339,43 +1363,76 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
     }
 
     if ($name === 'save_snapshot') {
-        $snapName = strval($args['name'] ?? ('Snapshot ' . (count($snapshots) + 1)));
+        $rawName = trim(strval($args['name'] ?? ''));
+        $snapName = $rawName !== '' ? $rawName : ('Snapshot ' . (count($snapshots) + 1));
+        $existingIdx = -1;
+        foreach ($snapshots as $idx => $s) {
+            if (strtolower(trim(strval($s['name'] ?? ''))) === strtolower($snapName)) {
+                $existingIdx = $idx;
+                break;
+            }
+        }
         $snap = [
-            'id' => 'snap-' . dechex(time()) . '-' . substr(md5(uniqid()), 0, 4),
+            'id' => $existingIdx >= 0 ? ($snapshots[$existingIdx]['id'] ?? ('snap-' . dechex(time()) . '-' . substr(md5(uniqid()), 0, 4))) : ('snap-' . dechex(time()) . '-' . substr(md5(uniqid()), 0, 4)),
             'name' => $snapName,
             'timestamp' => date('c'),
-            'objects' => $objects,
-            'groups' => $groups
+            'objects' => array_values($objects),
+            'groups' => array_values($groups)
         ];
-        $snapshots[] = $snap;
+        if ($existingIdx >= 0) {
+            $snapshots[$existingIdx] = $snap;
+        } else {
+            $snapshots[] = $snap;
+        }
         saveSnapshots($snapshotsFile, $snapshots);
+        $verb = $existingIdx >= 0 ? "Updated" : "Saved";
         return [
             "content" => [[
                 "type" => "text",
-                "text" => "Saved snapshot '{$snap['name']}' (ID: {$snap['id']}) containing " . count($objects) . " objects and " . count($groups) . " groups."
+                "text" => "$verb snapshot '{$snap['name']}' (ID: {$snap['id']}) containing " . count($objects) . " objects and " . count($groups) . " groups."
             ]]
         ];
     }
 
     if ($name === 'restore_snapshot') {
-        pushUndoState($undoFile, $sceneFile, $groupsFile);
-        $target = strtolower(strval($args['name'] ?? ''));
+        $rawLookup = $args['id'] ?? $args['snapshot_id'] ?? $args['name'] ?? $args['snapshot_name'] ?? $args['snapshot'] ?? '';
+        $target = strtolower(trim(strval($rawLookup), " \t\n\r\0\x0B'\""));
+        if ($target === '') {
+            throw new Exception("Missing snapshot 'name' or 'id' to restore.");
+        }
+
         $found = null;
-        foreach ($snapshots as $s) {
-            if (strtolower($s['name']) === $target || strtolower($s['id']) === $target) {
-                $found = $s;
+        // Search newest to oldest: exact ID first, then exact name
+        for ($i = count($snapshots) - 1; $i >= 0; $i--) {
+            if (strtolower(trim(strval($snapshots[$i]['id'] ?? ''))) === $target) {
+                $found = $snapshots[$i];
                 break;
             }
         }
-        if (!$found) throw new Exception("Snapshot not found: '{$args['name']}'");
+        if (!$found) {
+            for ($i = count($snapshots) - 1; $i >= 0; $i--) {
+                if (strtolower(trim(strval($snapshots[$i]['name'] ?? ''))) === $target) {
+                    $found = $snapshots[$i];
+                    break;
+                }
+            }
+        }
+        if (!$found) {
+            $avail = array_map(function($s) { return "'{$s['name']}' [{$s['id']}]"; }, $snapshots);
+            $availMsg = !empty($avail) ? (" Available snapshots: " . implode(', ', $avail)) : " No snapshots saved.";
+            throw new Exception("Snapshot not found: '$rawLookup'.$availMsg");
+        }
 
-        saveSceneObjects($sceneFile, $found['objects'] ?? []);
-        saveSceneGroups($groupsFile, $found['groups'] ?? []);
+        pushUndoState($undoFile, $sceneFile, $groupsFile);
+        $restoredObjects = array_values(is_array($found['objects'] ?? null) ? $found['objects'] : []);
+        $restoredGroups = array_values(is_array($found['groups'] ?? null) ? $found['groups'] : []);
+        saveSceneObjects($sceneFile, $restoredObjects);
+        saveSceneGroups($groupsFile, $restoredGroups);
 
         return [
             "content" => [[
                 "type" => "text",
-                "text" => "Restored scene from snapshot '{$found['name']}' (" . count($found['objects'] ?? []) . " objects, " . count($found['groups'] ?? []) . " groups)."
+                "text" => "Restored scene from snapshot '{$found['name']}' [{$found['id']}] (" . count($restoredObjects) . " objects, " . count($restoredGroups) . " groups)."
             ]]
         ];
     }
@@ -1511,6 +1568,12 @@ function handleRpcRequest($req, $toolsList, $sceneFile, $groupsFile, $snapshotsF
     if ($m === 'tools/call') {
         $toolName = $params['name'] ?? '';
         $args = $params['arguments'] ?? [];
+        if (is_string($args)) {
+            $decoded = json_decode($args, true);
+            $args = is_array($decoded) ? $decoded : [];
+        } elseif (!is_array($args)) {
+            $args = [];
+        }
         try {
             $result = executeToolCall($toolName, $args, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
             return [
@@ -1616,11 +1679,16 @@ if (preg_match('#/api/scene/import/?$#', $uri)) {
 
 if (preg_match('#/api/scene/render/?$#', $uri)) {
     header("Content-Type: application/json; charset=utf-8");
-    $angle = $_GET['angle'] ?? 'isometric';
-    $w = intval($_GET['width'] ?? 640) ?: 640;
-    $h = intval($_GET['height'] ?? 480) ?: 480;
-    $render = renderPhpScenePng(getSceneObjects($sceneFile), $angle, $w, $h);
-    echo json_encode(array_merge(["success" => true], $render));
+    try {
+        $angle = $_GET['angle'] ?? 'isometric';
+        $w = intval($_GET['width'] ?? 640) ?: 640;
+        $h = intval($_GET['height'] ?? 480) ?: 480;
+        $render = renderPhpScenePng(getSceneObjects($sceneFile), $angle, $w, $h);
+        echo json_encode(array_merge(["success" => true], $render));
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode(["success" => false, "error" => $e->getMessage()]);
+    }
     exit;
 }
 
@@ -1639,9 +1707,43 @@ if (preg_match('#/api/scene/undo/?$#', $uri)) {
 if (preg_match('#/api/scene/snapshot/?$#', $uri)) {
     header("Content-Type: application/json; charset=utf-8");
     $input = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($input)) $input = [];
+    $action = strtolower(strval($input['action'] ?? 'save'));
     try {
-        $res = executeToolCall('save_snapshot', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
-        echo json_encode(["success" => true, "result" => $res, "snapshots" => getSnapshots($snapshotsFile)]);
+        if ($action === 'restore') {
+            $res = executeToolCall('restore_snapshot', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+            echo json_encode([
+                "success" => true,
+                "message" => $res['content'][0]['text'] ?? 'Snapshot restored',
+                "result" => $res,
+                "objects" => getSceneObjects($sceneFile),
+                "groups" => getSceneGroups($groupsFile),
+                "snapshots" => formatPhpSnapshotsSummary(getSnapshots($snapshotsFile))
+            ]);
+        } elseif ($action === 'delete') {
+            $target = strtolower(trim(strval($input['id'] ?? $input['name'] ?? '')));
+            $snaps = getSnapshots($snapshotsFile);
+            $filtered = [];
+            foreach ($snaps as $s) {
+                if (strtolower(trim(strval($s['id'] ?? ''))) === $target || strtolower(trim(strval($s['name'] ?? ''))) === $target) {
+                    continue;
+                }
+                $filtered[] = $s;
+            }
+            saveSnapshots($snapshotsFile, $filtered);
+            echo json_encode([
+                "success" => true,
+                "snapshots" => formatPhpSnapshotsSummary($filtered)
+            ]);
+        } else {
+            $res = executeToolCall('save_snapshot', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+            echo json_encode([
+                "success" => true,
+                "message" => $res['content'][0]['text'] ?? 'Snapshot saved',
+                "result" => $res,
+                "snapshots" => formatPhpSnapshotsSummary(getSnapshots($snapshotsFile))
+            ]);
+        }
     } catch (Exception $e) {
         http_response_code(400);
         echo json_encode(["success" => false, "error" => $e->getMessage()]);
@@ -1661,10 +1763,12 @@ if (preg_match('#/api/scene/?$#', $uri)) {
             }
         }
     }
+    $undoData = file_exists($undoFile) ? json_decode(file_get_contents($undoFile), true) : [];
     echo json_encode([
         "objects" => getSceneObjects($sceneFile),
         "groups" => getSceneGroups($groupsFile),
-        "snapshots" => getSnapshots($snapshotsFile)
+        "snapshots" => formatPhpSnapshotsSummary(getSnapshots($snapshotsFile)),
+        "canUndo" => is_array($undoData) && count($undoData) > 0
     ]);
     exit;
 }

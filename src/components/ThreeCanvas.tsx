@@ -245,11 +245,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     // Add or update objects
     objects.forEach(obj => {
       let mesh = currentMap.get(obj.id);
+      const pointsKey = obj.points ? JSON.stringify(obj.points) : '';
 
-      if (!mesh || mesh.userData.type !== obj.type) {
+      if (!mesh || mesh.userData.type !== obj.type || mesh.userData.pointsKey !== pointsKey) {
         if (mesh) {
           scene.remove(mesh);
           mesh.geometry.dispose();
+          if (Array.isArray(mesh.material)) {
+            mesh.material.forEach(m => m.dispose());
+          } else {
+            mesh.material.dispose();
+          }
           currentMap.delete(obj.id);
         }
 
@@ -264,7 +270,7 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         mesh = new THREE.Mesh(geometry, material);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
-        mesh.userData = { id: obj.id, type: obj.type };
+        mesh.userData = { id: obj.id, type: obj.type, pointsKey };
         scene.add(mesh);
         currentMap.set(obj.id, mesh);
       }
@@ -284,6 +290,12 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       }
       if (mat.wireframe !== obj.wireframe) {
         mat.wireframe = obj.wireframe;
+      }
+      if (obj.roughness !== undefined && mat.roughness !== obj.roughness) {
+        mat.roughness = obj.roughness;
+      }
+      if (obj.metalness !== undefined && mat.metalness !== obj.metalness) {
+        mat.metalness = obj.metalness;
       }
     });
 

@@ -88,6 +88,7 @@ export default function App() {
   const [renderImage, setRenderImage] = useState<string | null>(null);
   const [renderAngle, setRenderAngle] = useState<'isometric' | 'front' | 'side' | 'top' | 'three-quarters' | 'back'>('isometric');
   const [isRendering, setIsRendering] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
 
   const [showAttachModal, setShowAttachModal] = useState(false);
   const [attachSourceId, setAttachSourceId] = useState('');
@@ -105,6 +106,7 @@ export default function App() {
   const [isImporting, setIsImporting] = useState(false);
   const [showConventions, setShowConventions] = useState(false);
   const [snapshotNameInput, setSnapshotNameInput] = useState('');
+  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
 
   // Logs & Server status
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -136,6 +138,16 @@ export default function App() {
     ? '/mcp-server'
     : '';
 
+  const safeParseJson = async (res: Response) => {
+    const text = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+    const trimmed = text.trim();
+    if (trimmed.startsWith('<') || (!contentType.includes('json') && !trimmed.startsWith('{') && !trimmed.startsWith('['))) {
+      throw new Error(`Server returned HTTP ${res.status} (${res.statusText || 'non-JSON response'})`);
+    }
+    return JSON.parse(text);
+  };
+
   // Fetch 3D Scene Objects & Server Status
   const fetchSceneAndStatus = async () => {
     try {
@@ -146,16 +158,16 @@ export default function App() {
       ]);
 
       if (resScene && resScene.ok) {
-        const sceneData = await resScene.json();
+        const sceneData = await safeParseJson(resScene);
         if (Array.isArray(sceneData.objects)) setObjects(sceneData.objects);
         if (Array.isArray(sceneData.groups)) setGroups(sceneData.groups);
         if (Array.isArray(sceneData.snapshots)) setSnapshots(sceneData.snapshots);
         setCanUndo(Boolean(sceneData.canUndo));
       }
-      if (resStatus && resStatus.ok) setServerStatus(await resStatus.json());
-      if (resLogs && resLogs.ok) setLogs(await resLogs.json());
+      if (resStatus && resStatus.ok) setServerStatus(await safeParseJson(resStatus));
+      if (resLogs && resLogs.ok) setLogs(await safeParseJson(resLogs));
     } catch {
-      // ignore
+      // ignore polling hiccups
     }
   };
 
@@ -325,34 +337,72 @@ export default function App() {
   const handleSaveSnapshot = async () => {
     const name = snapshotNameInput.trim() || `Scene Snapshot ${snapshots.length + 1}`;
     try {
-      await fetch(`${currentPathPrefix}/api/scene/snapshot`, {
+      const res = await fetch(`${currentPathPrefix}/api/scene/snapshot`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'save', name }),
       });
-      setSnapshotNameInput('');
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setSnapshotNotice(data.error || 'Failed to save snapshot');
+      } else {
+        if (Array.isArray(data.snapshots)) setSnapshots(data.snapshots);
+        setSnapshotNameInput('');
+        setSnapshotNotice(`Saved "${name}"`);
+        setTimeout(() => setSnapshotNotice(null), 2500);
+      }
       fetchSceneAndStatus();
     } catch (err) {
       console.error('Failed to save snapshot', err);
+      setSnapshotNotice('Failed to save snapshot');
     }
   };
 
   // Restore Snapshot
-  const handleRestoreSnapshot = async (name: string) => {
+  const handleRestoreSnapshot = async (id: string, name: string) => {
     try {
       const res = await fetch(`${currentPathPrefix}/api/scene/snapshot`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'restore', name }),
+        body: JSON.stringify({ action: 'restore', id, name }),
       });
       const data = await res.json();
-      if (data.objects) {
-        setObjects(data.objects);
-        if (data.groups) setGroups(data.groups);
+      if (!res.ok || data.error) {
+        setSnapshotNotice(data.error || 'Failed to restore snapshot');
+        return;
       }
+      if (Array.isArray(data.objects)) {
+        setObjects(data.objects);
+        if (selectedId && !data.objects.some((o: Scene3DObject) => o.id === selectedId)) {
+          setSelectedId(null);
+        }
+      }
+      if (Array.isArray(data.groups)) setGroups(data.groups);
+      if (Array.isArray(data.snapshots)) setSnapshots(data.snapshots);
+      setSnapshotNotice(`Restored "${name}" (${Array.isArray(data.objects) ? data.objects.length : 0} objects)`);
+      setTimeout(() => setSnapshotNotice(null), 2500);
       fetchSceneAndStatus();
     } catch (err) {
       console.error('Failed to restore snapshot', err);
+      setSnapshotNotice('Failed to restore snapshot');
+    }
+  };
+
+  // Delete Snapshot
+  const handleDeleteSnapshot = async (id: string, name: string) => {
+    try {
+      const res = await fetch(`${currentPathPrefix}/api/scene/snapshot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id, name }),
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.snapshots)) {
+        setSnapshots(data.snapshots);
+      }
+      fetchSceneAndStatus();
+    } catch (err) {
+      console.error('Failed to delete snapshot', err);
     }
   };
 
@@ -360,14 +410,26 @@ export default function App() {
   const handleCaptureRender = async (angle = renderAngle) => {
     setIsRendering(true);
     setRenderAngle(angle);
+    setRenderError(null);
     try {
-      const res = await fetch(`${currentPathPrefix}/api/scene/render?angle=${angle}`);
-      const data = await res.json();
+      const url = `${currentPathPrefix}/api/scene/render?angle=${encodeURIComponent(angle)}`;
+      let res = await fetch(url);
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        await new Promise(r => setTimeout(r, 400));
+        res = await fetch(url);
+      }
+      const data = await safeParseJson(res);
+      if (!res.ok || data.error) {
+        setRenderError(data.error || `Render failed with status ${res.status}`);
+        return;
+      }
       if (data.dataUrl) {
         setRenderImage(data.dataUrl);
+      } else {
+        setRenderError('Render completed without image data');
       }
-    } catch (err) {
-      console.error('Render failed', err);
+    } catch (err: any) {
+      setRenderError(err?.message || 'Unable to render scene');
     } finally {
       setIsRendering(false);
     }
@@ -1031,6 +1093,9 @@ export default function App() {
                     type="text"
                     value={snapshotNameInput}
                     onChange={(e) => setSnapshotNameInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSaveSnapshot();
+                    }}
                     placeholder="Snapshot name..."
                     className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-xs text-white"
                   />
@@ -1043,17 +1108,35 @@ export default function App() {
                   </button>
                 </div>
 
+                {snapshotNotice && (
+                  <div className="mt-1.5 text-[10px] font-mono text-emerald-400">
+                    {snapshotNotice}
+                  </div>
+                )}
+
                 {snapshots.length > 0 && (
-                  <div className="flex flex-wrap gap-1 mt-2">
+                  <div className="flex flex-wrap gap-1.5 mt-2">
                     {snapshots.map(s => (
-                      <button
+                      <div
                         key={s.id}
-                        onClick={() => handleRestoreSnapshot(s.name)}
-                        className="px-2 py-0.5 rounded text-[10px] bg-slate-950 border border-slate-800 text-slate-400 hover:text-white"
-                        title="Restore this snapshot"
+                        className="inline-flex items-center rounded bg-slate-950 border border-slate-800 overflow-hidden"
                       >
-                        ↺ {s.name}
-                      </button>
+                        <button
+                          onClick={() => handleRestoreSnapshot(s.id, s.name)}
+                          className="px-2 py-0.5 text-[10px] text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
+                          title={`Restore "${s.name}" (${s.count ?? '?'} objects)`}
+                        >
+                          ↺ {s.name}{typeof s.count === 'number' ? ` (${s.count})` : ''}
+                        </button>
+                        <button
+                          onClick={() => handleDeleteSnapshot(s.id, s.name)}
+                          className="px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-red-400 hover:bg-slate-900 border-l border-slate-800 transition-colors"
+                          title={`Delete snapshot "${s.name}"`}
+                          aria-label={`Delete snapshot ${s.name}`}
+                        >
+                          ×
+                        </button>
+                      </div>
                     ))}
                   </div>
                 )}
@@ -1373,6 +1456,17 @@ export default function App() {
                 <div className="flex items-center gap-2 text-indigo-400 text-xs">
                   <RefreshCw className="w-4 h-4 animate-spin" />
                   <span>Generating 3D render...</span>
+                </div>
+              ) : renderError ? (
+                <div className="flex flex-col items-center gap-3 px-6 text-center">
+                  <span className="text-xs text-red-400 font-mono">{renderError}</span>
+                  <button
+                    onClick={() => handleCaptureRender(renderAngle)}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry Render</span>
+                  </button>
                 </div>
               ) : renderImage ? (
                 <img src={renderImage} alt="3D Scene Render" className="w-full h-full object-contain" />

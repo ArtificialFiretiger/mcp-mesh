@@ -98,10 +98,10 @@ function parseHexColor(hex: string): [number, number, number] {
 
 // Generates primitive 3D triangle meshes
 export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
-  const [px, py, pz] = obj.position;
-  const [rx, ry, rz] = obj.rotation.map(deg => (deg * Math.PI) / 180);
-  const [sx, sy, sz] = obj.scale;
-  const baseColor = parseHexColor(obj.color);
+  const [px, py, pz] = Array.isArray(obj.position) ? obj.position : [0, 0, 0];
+  const [rx, ry, rz] = (Array.isArray(obj.rotation) ? obj.rotation : [0, 0, 0]).map(deg => ((Number(deg) || 0) * Math.PI) / 180);
+  const [sx, sy, sz] = Array.isArray(obj.scale) ? obj.scale : [1, 1, 1];
+  const baseColor = parseHexColor(obj.color || '#6366f1');
 
   // Rotation matrices
   const cosX = Math.cos(rx), sinX = Math.sin(rx);

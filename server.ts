@@ -365,7 +365,7 @@ async function createServer() {
     },
     {
       name: "save_snapshot",
-      description: `Save a named snapshot of the current 3D scene (e.g. 'before_antlers') to safely try experimental changes.`,
+      description: `Save a named snapshot of the current 3D scene (e.g. 'before_antlers') to safely try experimental changes. If a snapshot with the same name already exists, it updates that snapshot.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -376,13 +376,13 @@ async function createServer() {
     },
     {
       name: "restore_snapshot",
-      description: `Restore the 3D scene from a previously saved snapshot.`,
+      description: `Restore the 3D scene (objects and groups) from a previously saved snapshot by name or ID.`,
       inputSchema: {
         type: "object",
         properties: {
-          name: { type: "string", description: "Snapshot label to restore" },
+          name: { type: "string", description: "Snapshot label or ID to restore" },
+          id: { type: "string", description: "Optional snapshot ID (e.g. 'snap-...')" },
         },
-        required: ["name"],
       },
     },
     {
@@ -719,36 +719,56 @@ async function createServer() {
     }
 
     if (name === "save_snapshot") {
-      const snapName = String(args?.name || `Snapshot ${savedSnapshots.length + 1}`);
+      const snapName = String(args?.name || `Snapshot ${savedSnapshots.length + 1}`).trim() || `Snapshot ${savedSnapshots.length + 1}`;
+      const existingIdx = savedSnapshots.findIndex(s => s.name.toLowerCase() === snapName.toLowerCase());
       const snap: SceneSnapshot = {
-        id: 'snap-' + Date.now().toString(36),
+        id: existingIdx >= 0
+          ? savedSnapshots[existingIdx].id
+          : 'snap-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 5),
         name: snapName,
         timestamp: new Date().toISOString(),
         objects: JSON.parse(JSON.stringify(sceneObjects)),
         groups: JSON.parse(JSON.stringify(sceneGroups)),
       };
-      savedSnapshots.push(snap);
+      if (existingIdx >= 0) {
+        savedSnapshots[existingIdx] = snap;
+      } else {
+        savedSnapshots.push(snap);
+      }
       return {
         content: [{
           type: "text",
-          text: `Saved snapshot '${snap.name}' (ID: ${snap.id}) containing ${snap.objects.length} objects and ${snap.groups.length} groups.`,
+          text: `${existingIdx >= 0 ? 'Updated' : 'Saved'} snapshot '${snap.name}' (ID: ${snap.id}) containing ${snap.objects.length} objects and ${snap.groups.length} groups.`,
         }],
       };
     }
 
     if (name === "restore_snapshot") {
-      pushUndoState();
-      const target = String(args?.name || '').toLowerCase();
-      const snap = savedSnapshots.find(s => s.name.toLowerCase() === target || s.id.toLowerCase() === target);
-      if (!snap) throw new Error(`Snapshot not found: '${args?.name}'`);
+      const rawLookup = args?.id ?? args?.snapshot_id ?? args?.name ?? args?.snapshot_name ?? args?.snapshot ?? '';
+      const target = String(rawLookup).trim().replace(/^['"]+|['"]+$/g, '').toLowerCase();
+      if (!target) {
+        throw new Error("Missing snapshot 'name' or 'id' to restore.");
+      }
 
-      sceneObjects = JSON.parse(JSON.stringify(snap.objects));
-      sceneGroups = JSON.parse(JSON.stringify(snap.groups));
+      // Search newest to oldest: exact ID first, then exact name
+      const reversed = [...savedSnapshots].reverse();
+      const snap =
+        reversed.find(s => s.id.toLowerCase() === target) ||
+        reversed.find(s => s.name.trim().toLowerCase() === target);
+
+      if (!snap) {
+        const available = savedSnapshots.map(s => `'${s.name}' [${s.id}]`).join(', ');
+        throw new Error(`Snapshot not found: '${rawLookup}'.${available ? ` Available snapshots: ${available}` : ' No snapshots saved.'}`);
+      }
+
+      pushUndoState();
+      sceneObjects = JSON.parse(JSON.stringify(snap.objects || []));
+      sceneGroups = JSON.parse(JSON.stringify(snap.groups || []));
 
       return {
         content: [{
           type: "text",
-          text: `Restored scene from snapshot '${snap.name}' (${sceneObjects.length} objects, ${sceneGroups.length} groups).`,
+          text: `Restored scene from snapshot '${snap.name}' [${snap.id}] (${sceneObjects.length} objects, ${sceneGroups.length} groups).`,
         }],
       };
     }
@@ -977,7 +997,11 @@ async function createServer() {
   };
 
   mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+    const { name, arguments: rawArgs } = request.params;
+    let args: any = rawArgs || {};
+    if (typeof args === 'string') {
+      try { args = JSON.parse(args); } catch { args = {}; }
+    }
     addLog('tool_call', { name, args });
     return executeToolCall(name, args);
   });
@@ -1056,7 +1080,10 @@ async function createServer() {
 
       if (method === "tools/call") {
         const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
+        let toolArgs = params?.arguments || {};
+        if (typeof toolArgs === 'string') {
+          try { toolArgs = JSON.parse(toolArgs); } catch { toolArgs = {}; }
+        }
         try {
           const result = executeToolCall(toolName, toolArgs);
           return { jsonrpc: "2.0", id: id ?? 1, result };
@@ -1178,13 +1205,32 @@ async function createServer() {
 
   apiRouter.post("/api/scene/snapshot", (req, res) => {
     try {
-      const action = req.body?.action || 'save';
-      if (action === 'save') {
-        const resMsg = executeToolCall("save_snapshot", { name: req.body?.name });
-        res.json({ success: true, message: resMsg.content[0].text, snapshots: savedSnapshots });
+      const action = String(req.body?.action || 'save').toLowerCase();
+      const snapSummary = () => savedSnapshots.map(s => ({ id: s.id, name: s.name, timestamp: s.timestamp, count: s.objects.length }));
+
+      if (action === 'restore') {
+        const resMsg = executeToolCall("restore_snapshot", {
+          id: req.body?.id,
+          name: req.body?.name,
+        });
+        res.json({
+          success: true,
+          message: resMsg.content[0].text,
+          objects: sceneObjects,
+          groups: sceneGroups,
+          snapshots: snapSummary(),
+        });
+      } else if (action === 'delete') {
+        const target = String(req.body?.id ?? req.body?.name ?? '').trim().toLowerCase();
+        const before = savedSnapshots.length;
+        savedSnapshots = savedSnapshots.filter(s => s.id.toLowerCase() !== target && s.name.trim().toLowerCase() !== target);
+        if (savedSnapshots.length === before) {
+          return res.status(404).json({ error: `Snapshot not found` });
+        }
+        res.json({ success: true, snapshots: snapSummary() });
       } else {
-        const resMsg = executeToolCall("restore_snapshot", { name: req.body?.name });
-        res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
+        const resMsg = executeToolCall("save_snapshot", { name: req.body?.name });
+        res.json({ success: true, message: resMsg.content[0].text, snapshots: snapSummary() });
       }
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1230,13 +1276,23 @@ async function createServer() {
 
   // Render endpoint returning PNG image or JSON data
   apiRouter.get("/api/scene/render", (req, res) => {
-    const angle = (req.query.angle as any) || 'isometric';
-    const render = renderSceneToPng(sceneObjects, { cameraAngle: angle });
-    if (req.query.format === 'raw') {
-      res.setHeader('Content-Type', 'image/png');
-      return res.send(render.buffer);
+    try {
+      const angle = (req.query.angle as any) || 'isometric';
+      const render = renderSceneToPng(sceneObjects, { cameraAngle: angle });
+      if (req.query.format === 'raw') {
+        res.setHeader('Content-Type', 'image/png');
+        return res.send(render.buffer);
+      }
+      res.json({
+        success: true,
+        base64: render.base64,
+        dataUrl: render.dataUrl,
+        cameraPosition: render.cameraPosition,
+        cameraTarget: render.cameraTarget,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Render failed' });
     }
-    res.json(render);
   });
 
   apiRouter.post("/api/scene/webgl-screenshot", (req, res) => {
