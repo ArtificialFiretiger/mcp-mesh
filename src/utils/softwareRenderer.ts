@@ -97,7 +97,7 @@ function parseHexColor(hex: string): [number, number, number] {
 }
 
 // Generates primitive 3D triangle meshes
-function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
+export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
   const [px, py, pz] = obj.position;
   const [rx, ry, rz] = obj.rotation.map(deg => (deg * Math.PI) / 180);
   const [sx, sy, sz] = obj.scale;
@@ -141,14 +141,14 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       transform(-s, -s, -s), transform(s, -s, -s), transform(s, s, -s), transform(-s, s, -s),
       transform(-s, -s, s), transform(s, -s, s), transform(s, s, s), transform(-s, s, s),
     ];
-    // Front, Back, Top, Bottom, Left, Right (2 triangles each)
+    // Front (+Z), Back (-Z), Top (+Y), Bottom (-Y), Left (-X), Right (+X) - outward CCW
     rawTriangles.push(
       { p1: v[4], p2: v[5], p3: v[6] }, { p1: v[4], p2: v[6], p3: v[7] },
       { p1: v[1], p2: v[0], p3: v[3] }, { p1: v[1], p2: v[3], p3: v[2] },
-      { p1: v[3], p2: v[2], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[7] },
-      { p1: v[0], p2: v[4], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[1] },
-      { p1: v[0], p2: v[3], p3: v[7] }, { p1: v[0], p2: v[7], p3: v[4] },
-      { p1: v[5], p2: v[6], p3: v[2] }, { p1: v[5], p2: v[2], p3: v[1] },
+      { p1: v[3], p2: v[7], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[2] },
+      { p1: v[0], p2: v[1], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[4] },
+      { p1: v[0], p2: v[4], p3: v[7] }, { p1: v[0], p2: v[7], p3: v[3] },
+      { p1: v[5], p2: v[1], p3: v[2] }, { p1: v[5], p2: v[2], p3: v[6] },
     );
   } else if (obj.type === 'pyramid') {
     const s = 0.6;
@@ -159,12 +159,12 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     const b2 = transform(s, -h, s);
     const b3 = transform(-s, -h, s);
     rawTriangles.push(
-      { p1: b0, p2: b1, p3: tip },
-      { p1: b1, p2: b2, p3: tip },
-      { p1: b2, p2: b3, p3: tip },
-      { p1: b3, p2: b0, p3: tip },
-      { p1: b0, p2: b2, p3: b1 },
-      { p1: b0, p2: b3, p3: b2 },
+      { p1: b0, p2: b3, p3: tip },
+      { p1: b3, p2: b2, p3: tip },
+      { p1: b2, p2: b1, p3: tip },
+      { p1: b1, p2: b0, p3: tip },
+      { p1: b0, p2: b1, p3: b2 },
+      { p1: b0, p2: b2, p3: b3 },
     );
   } else if (obj.type === 'plane') {
     const s = 0.8;
@@ -173,12 +173,12 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     const v2 = transform(s, 0, s);
     const v3 = transform(-s, 0, s);
     rawTriangles.push(
-      { p1: v0, p2: v1, p3: v2 },
-      { p1: v0, p2: v2, p3: v3 },
+      { p1: v0, p2: v3, p3: v2 },
+      { p1: v0, p2: v2, p3: v1 },
     );
   } else if (obj.type === 'sphere') {
-    const rings = 8;
-    const segments = 12;
+    const rings = 10;
+    const segments = 14;
     const r = 0.75;
     const grid: Vec3[][] = [];
     for (let i = 0; i <= rings; i++) {
@@ -196,8 +196,8 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     for (let i = 0; i < rings; i++) {
       for (let j = 0; j < segments; j++) {
         rawTriangles.push(
-          { p1: grid[i][j], p2: grid[i + 1][j], p3: grid[i + 1][j + 1] },
-          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i][j + 1] }
+          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i + 1][j] },
+          { p1: grid[i][j], p2: grid[i][j + 1], p3: grid[i + 1][j + 1] }
         );
       }
     }
@@ -217,14 +217,105 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     }
     for (let j = 0; j < segments; j++) {
       rawTriangles.push(
-        { p1: topRing[j], p2: botRing[j], p3: botRing[j + 1] },
-        { p1: topRing[j], p2: botRing[j + 1], p3: topRing[j + 1] },
-        { p1: topCap, p2: topRing[j], p3: topRing[j + 1] },
-        { p1: botCap, p2: botRing[j + 1], p3: botRing[j] }
+        { p1: topRing[j], p2: botRing[j + 1], p3: botRing[j] },
+        { p1: topRing[j], p2: topRing[j + 1], p3: botRing[j + 1] },
+        { p1: topCap, p2: topRing[j + 1], p3: topRing[j] },
+        { p1: botCap, p2: botRing[j], p3: botRing[j + 1] }
       );
     }
+  } else if (obj.type === 'cone') {
+    const segments = 14;
+    const r = 0.7;
+    const h = 0.7;
+    const tip = transform(0, h, 0);
+    const botCenter = transform(0, -h, 0);
+    const ring: Vec3[] = [];
+    for (let j = 0; j <= segments; j++) {
+      const th = (j * 2 * Math.PI) / segments;
+      ring[j] = transform(r * Math.cos(th), -h, r * Math.sin(th));
+    }
+    for (let j = 0; j < segments; j++) {
+      rawTriangles.push(
+        { p1: tip, p2: ring[j + 1], p3: ring[j] },
+        { p1: botCenter, p2: ring[j], p3: ring[j + 1] }
+      );
+    }
+  } else if (obj.type === 'torus') {
+    const radialSeg = 14;
+    const tubularSeg = 10;
+    const R = 0.6;
+    const tubeR = 0.22;
+    const grid: Vec3[][] = [];
+    for (let i = 0; i <= radialSeg; i++) {
+      const u = (i * 2 * Math.PI) / radialSeg;
+      grid[i] = [];
+      for (let j = 0; j <= tubularSeg; j++) {
+        const v = (j * 2 * Math.PI) / tubularSeg;
+        const x = (R + tubeR * Math.cos(v)) * Math.cos(u);
+        const y = (R + tubeR * Math.cos(v)) * Math.sin(u);
+        const z = tubeR * Math.sin(v);
+        grid[i][j] = transform(x, y, z);
+      }
+    }
+    for (let i = 0; i < radialSeg; i++) {
+      for (let j = 0; j < tubularSeg; j++) {
+        rawTriangles.push(
+          { p1: grid[i][j], p2: grid[i + 1][j], p3: grid[i + 1][j + 1] },
+          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i][j + 1] }
+        );
+      }
+    }
+  } else if (obj.type === 'curved_tube') {
+    const pts = (obj.points && obj.points.length >= 2)
+      ? obj.points
+      : [[0, 0, 0], [0.2, 0.6, 0.1], [-0.1, 1.2, 0.3], [0.4, 1.7, 0.5]];
+    const r = 0.15;
+    const segs = 8;
+    const rings: Vec3[][] = [];
+
+    for (let i = 0; i < pts.length; i++) {
+      const curr = pts[i];
+      const next = pts[Math.min(i + 1, pts.length - 1)];
+      const prev = pts[Math.max(i - 1, 0)];
+      let tx = next[0] - prev[0], ty = next[1] - prev[1], tz = next[2] - prev[2];
+      const tlen = Math.hypot(tx, ty, tz) || 1;
+      tx /= tlen; ty /= tlen; tz /= tlen;
+
+      // Build perpendicular basis
+      const refX = Math.abs(tx) < 0.9 ? 1 : 0;
+      const refY = Math.abs(tx) < 0.9 ? 0 : 1;
+      let bx = ty * 0 - tz * refY;
+      let by = tz * refX - tx * 0;
+      let bz = tx * refY - ty * refX;
+      const blen = Math.hypot(bx, by, bz) || 1;
+      bx /= blen; by /= blen; bz /= blen;
+
+      const nx = by * tz - bz * ty;
+      const ny = bz * tx - bx * tz;
+      const nz = bx * ty - by * tx;
+
+      rings[i] = [];
+      for (let j = 0; j <= segs; j++) {
+        const th = (j * 2 * Math.PI) / segs;
+        const cosT = Math.cos(th) * r;
+        const sinT = Math.sin(th) * r;
+        rings[i][j] = transform(
+          curr[0] + bx * cosT + nx * sinT,
+          curr[1] + by * cosT + ny * sinT,
+          curr[2] + bz * cosT + nz * sinT
+        );
+      }
+    }
+
+    for (let i = 0; i < rings.length - 1; i++) {
+      for (let j = 0; j < segs; j++) {
+        rawTriangles.push(
+          { p1: rings[i][j], p2: rings[i + 1][j], p3: rings[i + 1][j + 1] },
+          { p1: rings[i][j], p2: rings[i + 1][j + 1], p3: rings[i][j + 1] }
+        );
+      }
+    }
   } else {
-    // Fallback: cylinder / box for cone / torus / curved_tube
     const s = 0.5;
     const v = [
       transform(-s, -s, -s), transform(s, -s, -s), transform(s, s, -s), transform(-s, s, -s),
@@ -233,8 +324,10 @@ function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     rawTriangles.push(
       { p1: v[4], p2: v[5], p3: v[6] }, { p1: v[4], p2: v[6], p3: v[7] },
       { p1: v[1], p2: v[0], p3: v[3] }, { p1: v[1], p2: v[3], p3: v[2] },
-      { p1: v[3], p2: v[2], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[7] },
-      { p1: v[0], p2: v[4], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[1] },
+      { p1: v[3], p2: v[7], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[2] },
+      { p1: v[0], p2: v[1], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[4] },
+      { p1: v[0], p2: v[4], p3: v[7] }, { p1: v[0], p2: v[7], p3: v[3] },
+      { p1: v[5], p2: v[1], p3: v[2] }, { p1: v[5], p2: v[2], p3: v[6] },
     );
   }
 
@@ -328,15 +421,25 @@ export function renderSceneToPng(objects: Scene3DObject[], options: RenderOption
   const fwdLen = Math.sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ) || 1;
   fwdX /= fwdLen; fwdY /= fwdLen; fwdZ /= fwdLen;
 
-  // Right vector: Forward x WorldUp (0, 1, 0)
-  let rightX = fwdZ, rightY = 0, rightZ = -fwdX;
-  const rightLen = Math.sqrt(rightX * rightX + rightZ * rightZ) || 1;
-  rightX /= rightLen; rightZ /= rightLen;
+  // Gimbal-safe World Up (if looking directly along Y, use -Z as up)
+  let worldUpX = 0, worldUpY = 1, worldUpZ = 0;
+  if (Math.abs(fwdX) < 0.01 && Math.abs(fwdZ) < 0.01) {
+    worldUpX = 0; worldUpY = 0; worldUpZ = fwdY < 0 ? -1 : 1;
+  }
+
+  // Right vector: Forward x WorldUp
+  let rightX = fwdY * worldUpZ - fwdZ * worldUpY;
+  let rightY = fwdZ * worldUpX - fwdX * worldUpZ;
+  let rightZ = fwdX * worldUpY - fwdY * worldUpX;
+  const rightLen = Math.sqrt(rightX * rightX + rightY * rightY + rightZ * rightZ) || 1;
+  rightX /= rightLen; rightY /= rightLen; rightZ /= rightLen;
 
   // Up vector: Right x Forward
-  const upX = rightY * fwdZ - rightZ * fwdY;
-  const upY = rightZ * fwdX - rightX * fwdZ;
-  const upZ = rightX * fwdY - rightY * fwdX;
+  let upX = rightY * fwdZ - rightZ * fwdY;
+  let upY = rightZ * fwdX - rightX * fwdZ;
+  let upZ = rightX * fwdY - rightY * fwdX;
+  const upLen = Math.sqrt(upX * upX + upY * upY + upZ * upZ) || 1;
+  upX /= upLen; upY /= upLen; upZ /= upLen;
 
   // Focal length / FOV (45 deg)
   const fov = 45 * (Math.PI / 180);
@@ -386,14 +489,7 @@ export function renderSceneToPng(objects: Scene3DObject[], options: RenderOption
 
   // Draw perspective ground grid lines
   const gridColor: [number, number, number] = [30, 41, 59];
-  function drawLine(p1: Vec3, p2: Vec3, col: [number, number, number]) {
-    const proj1 = project(p1);
-    const proj2 = project(p2);
-    if (!proj1.visible || !proj2.visible) return;
-
-    let x0 = proj1.sx, y0 = proj1.sy;
-    let x1 = proj2.sx, y1 = proj2.sy;
-
+  function drawScreenLine(x0: number, y0: number, x1: number, y1: number, col: [number, number, number]) {
     const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     const dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     let err = dx + dy;
@@ -410,6 +506,13 @@ export function renderSceneToPng(objects: Scene3DObject[], options: RenderOption
       if (e2 >= dy) { err += dy; x0 += sx; }
       if (e2 <= dx) { err += dx; y0 += sy; }
     }
+  }
+
+  function drawLine(p1: Vec3, p2: Vec3, col: [number, number, number]) {
+    const proj1 = project(p1);
+    const proj2 = project(p2);
+    if (!proj1.visible || !proj2.visible) return;
+    drawScreenLine(proj1.sx, proj1.sy, proj2.sx, proj2.sy, col);
   }
 
   for (let i = -10; i <= 10; i += 2) {
@@ -456,9 +559,9 @@ export function renderSceneToPng(objects: Scene3DObject[], options: RenderOption
 
     if (wireframe) {
       const wfColor: [number, number, number] = [148, 163, 184];
-      drawLine({ x: tri.proj1.sx, y: tri.proj1.sy, z: 0 }, { x: tri.proj2.sx, y: tri.proj2.sy, z: 0 }, wfColor);
-      drawLine({ x: tri.proj2.sx, y: tri.proj2.sy, z: 0 }, { x: tri.proj3.sx, y: tri.proj3.sy, z: 0 }, wfColor);
-      drawLine({ x: tri.proj3.sx, y: tri.proj3.sy, z: 0 }, { x: tri.proj1.sx, y: tri.proj1.sy, z: 0 }, wfColor);
+      drawScreenLine(tri.proj1.sx, tri.proj1.sy, tri.proj2.sx, tri.proj2.sy, wfColor);
+      drawScreenLine(tri.proj2.sx, tri.proj2.sy, tri.proj3.sx, tri.proj3.sy, wfColor);
+      drawScreenLine(tri.proj3.sx, tri.proj3.sy, tri.proj1.sx, tri.proj1.sy, wfColor);
       continue;
     }
 

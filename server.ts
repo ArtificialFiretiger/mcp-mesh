@@ -17,6 +17,12 @@ import {
   SCENE_CONVENTIONS,
 } from './src/types.ts';
 import { renderSceneToPng } from './src/utils/softwareRenderer.ts';
+import {
+  exportSceneToObj,
+  exportSceneToGltf,
+  importObjToScene,
+  importGltfToScene,
+} from './src/utils/sceneIO.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -401,6 +407,43 @@ async function createServer() {
       inputSchema: {
         type: "object",
         properties: {},
+      },
+    },
+    {
+      name: "export_scene",
+      description: `Export the current 3D scene objects to standard Wavefront OBJ (.obj) or glTF 2.0 (.gltf) format. Returns vertices, faces, groups, and PBR materials. ${CONVENTIONS_DOC}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          format: {
+            type: "string",
+            enum: ["obj", "gltf"],
+            description: "Target format: 'obj' for Wavefront OBJ or 'gltf' for glTF 2.0 JSON (default: 'obj')",
+          },
+        },
+      },
+    },
+    {
+      name: "import_scene",
+      description: `Import 3D models into the scene from Wavefront OBJ (.obj) or glTF 2.0 (.gltf) text. Parses objects, vertices, transforms, and colors. ${CONVENTIONS_DOC}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          format: {
+            type: "string",
+            enum: ["obj", "gltf"],
+            description: "Format of the input model data: 'obj' or 'gltf'",
+          },
+          content: {
+            type: "string",
+            description: "Raw Wavefront OBJ text or glTF 2.0 JSON string",
+          },
+          merge: {
+            type: "boolean",
+            description: "Whether to append to the existing scene (true) or replace all objects (false). Default: true",
+          },
+        },
+        required: ["content"],
       },
     },
     {
@@ -861,6 +904,75 @@ async function createServer() {
       };
     }
 
+    if (name === "export_scene") {
+      const fmt = String(args?.format || 'obj').toLowerCase();
+      if (fmt === 'gltf') {
+        const gltf = exportSceneToGltf(sceneObjects, sceneGroups);
+        const gltfStr = JSON.stringify(gltf, null, 2);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Exported 3D Scene to glTF 2.0 (${sceneObjects.length} objects, ${gltfStr.length} characters):\n\n\`\`\`json\n${gltfStr.substring(0, 1500)}${gltfStr.length > 1500 ? '\n... (truncated for chat; download full glTF via UI or /api/scene/export?format=gltf)' : ''}\n\`\`\``,
+            },
+          ],
+        };
+      } else {
+        const objText = exportSceneToObj(sceneObjects);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Exported 3D Scene to Wavefront OBJ (${sceneObjects.length} objects, ${objText.length} characters):\n\n\`\`\`obj\n${objText.substring(0, 1500)}${objText.length > 1500 ? '\n... (truncated for chat; download full OBJ via UI or /api/scene/export?format=obj)' : ''}\n\`\`\``,
+            },
+          ],
+        };
+      }
+    }
+
+    if (name === "import_scene") {
+      pushUndoState();
+      const rawContent = String(args?.content || '').trim();
+      if (!rawContent) {
+        throw new Error("Missing 'content' parameter containing OBJ text or glTF JSON");
+      }
+
+      const isJson = rawContent.startsWith('{') || rawContent.startsWith('[');
+      const fmt = String(args?.format || (isJson ? 'gltf' : 'obj')).toLowerCase();
+      const merge = args?.merge !== false;
+
+      let importedCount = 0;
+      let summary = '';
+
+      if (fmt === 'gltf' || isJson) {
+        const res = importGltfToScene(rawContent);
+        if (!merge) {
+          sceneObjects = [];
+          sceneGroups = [];
+        }
+        sceneObjects.push(...res.objects);
+        if (res.groups.length > 0) sceneGroups.push(...res.groups);
+        importedCount = res.objects.length;
+        summary = `glTF: imported ${importedCount} objects (Total in scene: ${sceneObjects.length}).`;
+      } else {
+        const res = importObjToScene(rawContent);
+        if (!merge) {
+          sceneObjects = [];
+          sceneGroups = [];
+        }
+        sceneObjects.push(...res.objects);
+        importedCount = res.objects.length;
+        summary = `OBJ: imported ${importedCount} objects, ${res.stats.vertexCount} vertices, ${res.stats.faceCount} faces (Total in scene: ${sceneObjects.length}).`;
+      }
+
+      return {
+        content: [{
+          type: "text",
+          text: `Successfully imported 3D scene from ${summary}`,
+        }],
+      };
+    }
+
     throw new Error(`Tool not found: ${name}`);
   };
 
@@ -1074,6 +1186,43 @@ async function createServer() {
         const resMsg = executeToolCall("restore_snapshot", { name: req.body?.name });
         res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
       }
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  apiRouter.get("/api/scene/export", (req, res) => {
+    try {
+      const fmt = String(req.query.format || 'obj').toLowerCase();
+      if (fmt === 'gltf') {
+        const gltf = exportSceneToGltf(sceneObjects, sceneGroups);
+        if (req.query.download === 'true') {
+          res.setHeader('Content-Disposition', 'attachment; filename="scene.gltf"');
+          res.setHeader('Content-Type', 'application/json');
+          return res.send(JSON.stringify(gltf, null, 2));
+        }
+        res.json({ success: true, format: 'gltf', data: gltf });
+      } else {
+        const objText = exportSceneToObj(sceneObjects);
+        if (req.query.download === 'true') {
+          res.setHeader('Content-Disposition', 'attachment; filename="scene.obj"');
+          res.setHeader('Content-Type', 'text/plain');
+          return res.send(objText);
+        }
+        res.json({ success: true, format: 'obj', data: objText });
+      }
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  apiRouter.post("/api/scene/import", (req, res) => {
+    try {
+      const content = req.body?.content;
+      const fmt = req.body?.format;
+      const merge = req.body?.merge !== false;
+      const resMsg = executeToolCall("import_scene", { content, format: fmt, merge });
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }

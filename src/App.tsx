@@ -35,6 +35,8 @@ import {
   Link2,
   FolderTree,
   Download,
+  Upload,
+  FileCode2,
   Info,
   Maximize2,
   Share2,
@@ -95,6 +97,12 @@ export default function App() {
   const [attachOffset, setAttachOffset] = useState<[number, number, number]>([0, 0, 0]);
 
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [showImportExportModal, setShowImportExportModal] = useState(false);
+  const [importContent, setImportContent] = useState('');
+  const [importFormat, setImportFormat] = useState<'auto' | 'obj' | 'gltf'>('auto');
+  const [importMerge, setImportMerge] = useState(true);
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [isImporting, setIsImporting] = useState(false);
   const [showConventions, setShowConventions] = useState(false);
   const [snapshotNameInput, setSnapshotNameInput] = useState('');
 
@@ -426,6 +434,87 @@ export default function App() {
     }
   };
 
+  // Export scene as OBJ or glTF
+  const handleExportScene = async (format: 'obj' | 'gltf') => {
+    try {
+      const res = await fetch(`${currentPathPrefix}/api/scene/export?format=${format}`);
+      const json = await res.json();
+      if (!json.success) return;
+
+      const textContent = format === 'gltf'
+        ? JSON.stringify(json.data, null, 2)
+        : String(json.data);
+
+      const blob = new Blob([textContent], {
+        type: format === 'gltf' ? 'model/gltf+json' : 'text/plain;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `scene_${new Date().toISOString().slice(0, 10)}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Export failed', err);
+    }
+  };
+
+  // Import scene from OBJ or glTF text/file
+  const handleImportScene = async () => {
+    if (!importContent.trim()) return;
+    setIsImporting(true);
+    setImportStatus(null);
+    try {
+      const detectedFmt = importFormat === 'auto'
+        ? (importContent.trim().startsWith('{') ? 'gltf' : 'obj')
+        : importFormat;
+
+      const res = await fetch(`${currentPathPrefix}/api/scene/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: importContent,
+          format: detectedFmt,
+          merge: importMerge,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.objects) {
+        setObjects(data.objects);
+        if (data.groups) setGroups(data.groups);
+        setImportStatus(data.message || 'Scene imported successfully!');
+        setImportContent('');
+        fetchSceneAndStatus();
+      } else {
+        setImportStatus(`Import error: ${data.error || 'Failed to parse input'}`);
+      }
+    } catch (err: any) {
+      setImportStatus(`Import failed: ${err.message}`);
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.gltf') || lower.endsWith('.json')) {
+      setImportFormat('gltf');
+    } else if (lower.endsWith('.obj')) {
+      setImportFormat('obj');
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImportContent(reader.result);
+      }
+    };
+    reader.readAsText(file);
+  };
+
   // Test MCP tool via client
   const handleExecuteMcpTest = async () => {
     setIsCallingMcp(true);
@@ -504,7 +593,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-white">3D Scene Studio & MCP Server</h1>
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                   Active
                 </span>
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-mono bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
@@ -512,12 +601,23 @@ export default function App() {
                   /mcp-server
                 </span>
               </div>
-              <p className="text-xs text-slate-400">17 MCP Tools • Visual 3D Screenshot Render • Batching & Groups • Connection Attachments</p>
+              <p className="text-xs text-slate-400">20 MCP Tools • Visual 3D Screenshot Render • OBJ & glTF Import/Export • Groups & Snapping</p>
             </div>
           </div>
 
           {/* Quick Action Buttons & Tabs */}
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                setImportStatus(null);
+                setShowImportExportModal(true);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>OBJ / glTF</span>
+            </button>
+
             <button
               onClick={() => {
                 setShowRenderModal(true);
@@ -556,7 +656,7 @@ export default function App() {
                 }`}
               >
                 <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                <span>MCP Tools (17)</span>
+                <span>MCP Tools (20)</span>
               </button>
               <button
                 onClick={() => setActiveTab('logs')}
@@ -998,7 +1098,7 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Zap className="w-4 h-4 text-amber-400" />
-                  <h2 className="text-base font-semibold text-white">Interactive MCP Tool Tester (17 Tools)</h2>
+                  <h2 className="text-base font-semibold text-white">Interactive MCP Tool Tester (20 Tools)</h2>
                 </div>
                 <span className="text-xs font-mono bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-slate-400">
                   tools/call
@@ -1015,6 +1115,14 @@ export default function App() {
                       setTesterTool(t);
                       if (t === 'render_scene') {
                         setTesterArgs(JSON.stringify({ camera_angle: 'isometric', width: 640, height: 480 }, null, 2));
+                      } else if (t === 'export_scene') {
+                        setTesterArgs(JSON.stringify({ format: 'gltf' }, null, 2));
+                      } else if (t === 'import_scene') {
+                        setTesterArgs(JSON.stringify({
+                          format: 'obj',
+                          merge: true,
+                          content: "o ImportedBox\nv -0.5 0.5 -0.5\nv 0.5 0.5 -0.5\nv 0.5 1.5 -0.5\nv -0.5 1.5 -0.5\nv -0.5 0.5 0.5\nv 0.5 0.5 0.5\nv 0.5 1.5 0.5\nv -0.5 1.5 0.5\nf 5 6 7\nf 5 7 8"
+                        }, null, 2));
                       } else if (t === 'batch_add_objects') {
                         setTesterArgs(JSON.stringify({
                           group_name: 'Robot',
@@ -1061,6 +1169,8 @@ export default function App() {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-white focus:outline-none"
                   >
                     <option value="render_scene">render_scene (Screenshot Image)</option>
+                    <option value="export_scene">export_scene (OBJ / glTF 2.0)</option>
+                    <option value="import_scene">import_scene (OBJ / glTF 2.0)</option>
                     <option value="batch_add_objects">batch_add_objects (Multi-shape create)</option>
                     <option value="attach_object">attach_object (Connection Points)</option>
                     <option value="list_objects">list_objects (Full transforms & bbox)</option>
@@ -1425,9 +1535,137 @@ export default function App() {
         </div>
       )}
 
+      {/* Import / Export OBJ & glTF Modal */}
+      {showImportExportModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <FileCode2 className="w-5 h-5 text-emerald-400" />
+                <h3 className="font-semibold text-white">Import / Export 3D Scene (OBJ &amp; glTF 2.0)</h3>
+              </div>
+              <button
+                onClick={() => setShowImportExportModal(false)}
+                className="text-slate-400 hover:text-white text-xs px-2 py-1"
+              >
+                ✕ Close
+              </button>
+            </div>
+
+            {/* Export Section */}
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h4 className="text-sm font-medium text-white">Export Current Scene ({objects.length} objects)</h4>
+                  <p className="text-xs text-slate-400">Download standard Wavefront OBJ or glTF 2.0 JSON for Blender, Three.js, or sharing.</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-3">
+                <button
+                  onClick={() => handleExportScene('obj')}
+                  disabled={objects.length === 0}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium flex items-center justify-center gap-2 transition-all"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Export Wavefront (.obj)</span>
+                </button>
+                <button
+                  onClick={() => handleExportScene('gltf')}
+                  disabled={objects.length === 0}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium flex items-center justify-center gap-2 transition-all"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Export glTF 2.0 (.gltf)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Import Section */}
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-medium text-white">Import 3D Model (.obj or .gltf)</h4>
+                  <p className="text-xs text-slate-400">Upload a file or paste raw OBJ/glTF contents below.</p>
+                </div>
+                <label className="cursor-pointer px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all">
+                  <Upload className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Choose File</span>
+                  <input
+                    type="file"
+                    accept=".obj,.gltf,.json"
+                    onChange={handleImportFileChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400">Format:</span>
+                  <select
+                    value={importFormat}
+                    onChange={(e) => setImportFormat(e.target.value as any)}
+                    className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white"
+                  >
+                    <option value="auto">Auto-detect</option>
+                    <option value="obj">Wavefront OBJ</option>
+                    <option value="gltf">glTF 2.0 JSON</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={importMerge}
+                    onChange={(e) => setImportMerge(e.target.checked)}
+                    className="rounded border-slate-700 bg-slate-900 text-indigo-500"
+                  />
+                  <span>Merge with existing objects (uncheck to replace)</span>
+                </label>
+              </div>
+
+              <textarea
+                rows={5}
+                value={importContent}
+                onChange={(e) => setImportContent(e.target.value)}
+                placeholder="Paste Wavefront .obj vertices/faces or glTF 2.0 JSON here..."
+                className="w-full bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs font-mono text-indigo-200 focus:outline-none focus:border-indigo-500"
+              />
+
+              {importStatus && (
+                <div className={`text-xs px-3 py-2 rounded-lg font-mono ${
+                  importStatus.toLowerCase().includes('error') || importStatus.toLowerCase().includes('fail')
+                    ? 'bg-red-500/10 text-red-400 border border-red-500/20'
+                    : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                }`}>
+                  {importStatus}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setShowImportExportModal(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleImportScene}
+                  disabled={isImporting || !importContent.trim()}
+                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1.5"
+                >
+                  {isImporting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  <span>Import into Scene</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Footer */}
       <footer className="border-t border-slate-900 py-3 px-6 text-center text-xs text-slate-500">
-        3D Scene Studio • 17 MCP Tools • Subdirectory: /mcp-server
+        3D Scene Studio • 20 MCP Tools • OBJ &amp; glTF Support • Subdirectory: /mcp-server
       </footer>
     </div>
   );

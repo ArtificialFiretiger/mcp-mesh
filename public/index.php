@@ -261,15 +261,25 @@ function renderPhpScenePng($objects, $angle = 'isometric', $w = 640, $h = 480) {
         $flen = sqrt($fx*$fx + $fy*$fy + $fz*$fz) ?: 1.0;
         $fx /= $flen; $fy /= $flen; $fz /= $flen;
 
-        // Right vector (Up = [0, 1, 0])
-        $rx = $fz; $ry = 0.0; $rz = -$fx;
-        $rlen = sqrt($rx*$rx + $rz*$rz) ?: 1.0;
-        $rx /= $rlen; $rz /= $rlen;
+        // Gimbal-safe World Up
+        $wux = 0.0; $wuy = 1.0; $wuz = 0.0;
+        if (abs($fx) < 0.01 && abs($fz) < 0.01) {
+            $wux = 0.0; $wuy = 0.0; $wuz = ($fy < 0) ? -1.0 : 1.0;
+        }
 
-        // True Up vector
+        // Right vector: Forward x WorldUp
+        $rx = $fy*$wuz - $fz*$wuy;
+        $ry = $fz*$wux - $fx*$wuz;
+        $rz = $fx*$wuy - $fy*$wux;
+        $rlen = sqrt($rx*$rx + $ry*$ry + $rz*$rz) ?: 1.0;
+        $rx /= $rlen; $ry /= $rlen; $rz /= $rlen;
+
+        // True Up vector: Right x Forward
         $ux = $ry*$fz - $rz*$fy;
         $uy = $rz*$fx - $rx*$fz;
         $uz = $rx*$fy - $ry*$fx;
+        $ulen = sqrt($ux*$ux + $uy*$uy + $uz*$uz) ?: 1.0;
+        $ux /= $ulen; $uy /= $ulen; $uz /= $ulen;
 
         // Translation relative to camera
         $dx = $worldPt[0] - $camPos[0];
@@ -408,6 +418,230 @@ function renderPhpScenePng($objects, $angle = 'isometric', $w = 640, $h = 480) {
         'base64' => $b64,
         'dataUrl' => 'data:image/png;base64,' . $b64
     ];
+}
+
+function exportPhpSceneToObj($objects) {
+    $lines = [
+        "# Wavefront OBJ File",
+        "# Exported by MCP 3D Scene Server",
+        "# Object count: " . count($objects),
+        "# Units: Y-Up, X-Right, Z-Forward",
+        ""
+    ];
+    $vOffset = 1;
+    foreach ($objects as $obj) {
+        $name = preg_replace('/\s+/', '_', $obj['name'] ?? 'Object');
+        $lines[] = "o $name";
+        $lines[] = "# ID: " . ($obj['id'] ?? '');
+        $lines[] = "# Type: " . ($obj['type'] ?? 'box');
+        $lines[] = "# Color: " . ($obj['color'] ?? '#6366f1');
+        $bbox = computePhpBoundingBox($obj);
+        $min = $bbox['min'];
+        $max = $bbox['max'];
+        $corners = [
+            [$min[0], $min[1], $min[2]],
+            [$max[0], $min[1], $min[2]],
+            [$max[0], $max[1], $min[2]],
+            [$min[0], $max[1], $min[2]],
+            [$min[0], $min[1], $max[2]],
+            [$max[0], $min[1], $max[2]],
+            [$max[0], $max[1], $max[2]],
+            [$min[0], $max[1], $max[2]],
+        ];
+        foreach ($corners as $c) {
+            $lines[] = sprintf("v %.4f %.4f %.4f", $c[0], $c[1], $c[2]);
+        }
+        $faces = [
+            [4,5,6], [4,6,7],
+            [1,0,3], [1,3,2],
+            [3,7,6], [3,6,2],
+            [0,1,5], [0,5,4],
+            [0,4,7], [0,7,3],
+            [5,1,2], [5,2,6]
+        ];
+        foreach ($faces as $f) {
+            $lines[] = "f " . ($vOffset + $f[0]) . " " . ($vOffset + $f[1]) . " " . ($vOffset + $f[2]);
+        }
+        $vOffset += 8;
+        $lines[] = "";
+    }
+    return implode("\n", $lines);
+}
+
+function exportPhpSceneToGltf($objects, $groups) {
+    $nodes = [];
+    $meshes = [];
+    $materials = [];
+    $accessors = [];
+    $bufferViews = [];
+    $binData = '';
+
+    foreach ($objects as $idx => $obj) {
+        $hex = ltrim($obj['color'] ?? '#6366f1', '#');
+        if (strlen($hex) === 3) $hex = $hex[0].$hex[0].$hex[1].$hex[1].$hex[2].$hex[2];
+        $r = (hexdec(substr($hex, 0, 2)) ?: 99) / 255.0;
+        $g = (hexdec(substr($hex, 2, 2)) ?: 102) / 255.0;
+        $b = (hexdec(substr($hex, 4, 2)) ?: 241) / 255.0;
+        $materials[] = [
+            'name' => 'mat_' . ($obj['name'] ?? $idx),
+            'pbrMetallicRoughness' => [
+                'baseColorFactor' => [round($r, 3), round($g, 3), round($b, 3), 1.0],
+                'metallicFactor' => floatval($obj['metalness'] ?? 0.2),
+                'roughnessFactor' => floatval($obj['roughness'] ?? 0.3)
+            ],
+            'doubleSided' => true
+        ];
+
+        $bbox = computePhpBoundingBox($obj);
+        $min = $bbox['min'];
+        $max = $bbox['max'];
+        $corners = [
+            [$min[0], $min[1], $min[2]],
+            [$max[0], $min[1], $min[2]],
+            [$max[0], $max[1], $min[2]],
+            [$min[0], $max[1], $min[2]],
+            [$min[0], $min[1], $max[2]],
+            [$max[0], $min[1], $max[2]],
+            [$max[0], $max[1], $max[2]],
+            [$min[0], $max[1], $max[2]],
+        ];
+        $faces = [
+            4,5,6, 4,6,7, 1,0,3, 1,3,2,
+            3,7,6, 3,6,2, 0,1,5, 0,5,4,
+            0,4,7, 0,7,3, 5,1,2, 5,2,6
+        ];
+
+        $posBytes = '';
+        foreach ($corners as $c) {
+            $posBytes .= pack('fff', $c[0], $c[1], $c[2]);
+        }
+        $posOffset = strlen($binData);
+        $binData .= $posBytes;
+        $posView = count($bufferViews);
+        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $posOffset, 'byteLength' => strlen($posBytes), 'target' => 34962];
+        $posAcc = count($accessors);
+        $accessors[] = ['bufferView' => $posView, 'byteOffset' => 0, 'componentType' => 5126, 'count' => 8, 'type' => 'VEC3', 'min' => $min, 'max' => $max];
+
+        $indBytes = '';
+        foreach ($faces as $fi) {
+            $indBytes .= pack('v', $fi);
+        }
+        while (strlen($indBytes) % 4 !== 0) $indBytes .= "\0";
+        $indOffset = strlen($binData);
+        $binData .= $indBytes;
+        $indView = count($bufferViews);
+        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $indOffset, 'byteLength' => count($faces) * 2, 'target' => 34963];
+        $indAcc = count($accessors);
+        $accessors[] = ['bufferView' => $indView, 'byteOffset' => 0, 'componentType' => 5123, 'count' => count($faces), 'type' => 'SCALAR', 'min' => [0], 'max' => [7]];
+
+        $meshIdx = count($meshes);
+        $meshes[] = [
+            'name' => $obj['name'] ?? "Mesh_$idx",
+            'primitives' => [[
+                'attributes' => ['POSITION' => $posAcc],
+                'indices' => $indAcc,
+                'material' => $idx,
+                'mode' => 4
+            ]]
+        ];
+
+        $nodes[] = [
+            'name' => $obj['name'] ?? "Node_$idx",
+            'mesh' => $meshIdx,
+            'extras' => [
+                'id' => $obj['id'] ?? null,
+                'type' => $obj['type'] ?? 'box',
+                'color' => $obj['color'] ?? '#6366f1',
+                'wireframe' => !empty($obj['wireframe']),
+                'groupId' => $obj['groupId'] ?? null,
+                'originalPosition' => $obj['position'] ?? [0,1,0],
+                'originalRotation' => $obj['rotation'] ?? [0,0,0],
+                'originalScale' => $obj['scale'] ?? [1,1,1]
+            ]
+        ];
+    }
+
+    return [
+        'asset' => ['version' => '2.0', 'generator' => 'MCP 3D Scene Server'],
+        'scene' => 0,
+        'scenes' => [['name' => 'Scene', 'nodes' => array_keys($nodes)]],
+        'nodes' => $nodes,
+        'meshes' => $meshes,
+        'materials' => $materials,
+        'accessors' => $accessors,
+        'bufferViews' => $bufferViews,
+        'buffers' => [['byteLength' => strlen($binData), 'uri' => 'data:application/octet-stream;base64,' . base64_encode($binData)]],
+        'extras' => ['mcpSceneVersion' => '2.0', 'objects' => $objects, 'groups' => $groups]
+    ];
+}
+
+function importPhpObjToScene($objText) {
+    $lines = preg_split('/\r?\n/', $objText);
+    $rawVerts = [];
+    $groups = [];
+    $curr = ['name' => 'Imported Mesh', 'vIndices' => [], 'faces' => 0, 'color' => null];
+    $palette = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4'];
+    $palIdx = 0;
+
+    foreach ($lines as $line) {
+        $t = trim($line);
+        if ($t === '' || $t[0] === '#') {
+            if (preg_match('/color[:=]\s*(#[0-9a-fA-F]{3,6})/i', $t, $m)) {
+                $curr['color'] = $m[1];
+            }
+            continue;
+        }
+        $parts = preg_split('/\s+/', $t);
+        $cmd = $parts[0];
+        if ($cmd === 'o' || $cmd === 'g') {
+            if (!empty($curr['vIndices'])) $groups[] = $curr;
+            $curr = [
+                'name' => trim(implode(' ', array_slice($parts, 1))) ?: ('Mesh_' . (count($groups) + 1)),
+                'vIndices' => [],
+                'faces' => 0,
+                'color' => $palette[$palIdx++ % count($palette)]
+            ];
+        } elseif ($cmd === 'v') {
+            $rawVerts[] = [floatval($parts[1] ?? 0), floatval($parts[2] ?? 0), floatval($parts[3] ?? 0)];
+        } elseif ($cmd === 'f') {
+            $curr['faces']++;
+            for ($i = 1; $i < count($parts); $i++) {
+                $seg = explode('/', $parts[$i])[0];
+                if (is_numeric($seg)) {
+                    $idx = intval($seg);
+                    $abs = $idx > 0 ? $idx - 1 : count($rawVerts) + $idx;
+                    if ($abs >= 0 && $abs < count($rawVerts)) $curr['vIndices'][] = $abs;
+                }
+            }
+        }
+    }
+    if (!empty($curr['vIndices'])) $groups[] = $curr;
+
+    $objects = [];
+    foreach ($groups as $grp) {
+        if (empty($grp['vIndices'])) continue;
+        $minX = $minY = $minZ = INF;
+        $maxX = $maxY = $maxZ = -INF;
+        foreach ($grp['vIndices'] as $vi) {
+            list($x, $y, $z) = $rawVerts[$vi];
+            if ($x < $minX) $minX = $x; if ($x > $maxX) $maxX = $x;
+            if ($y < $minY) $minY = $y; if ($y > $maxY) $maxY = $y;
+            if ($z < $minZ) $minZ = $z; if ($z > $maxZ) $maxZ = $z;
+        }
+        $objects[] = [
+            'id' => 'obj-' . dechex(time()) . '-' . substr(md5(uniqid()), 0, 4),
+            'name' => str_replace('_', ' ', $grp['name']),
+            'type' => 'box',
+            'position' => [round(($minX+$maxX)/2, 2), round(($minY+$maxY)/2, 2), round(($minZ+$maxZ)/2, 2)],
+            'rotation' => [0, 0, 0],
+            'scale' => [round(max(0.2, $maxX-$minX), 2), round(max(0.2, $maxY-$minY), 2), round(max(0.2, $maxZ-$minZ), 2)],
+            'color' => $grp['color'] ?? $palette[$palIdx++ % count($palette)],
+            'wireframe' => false,
+            'roughness' => 0.3,
+            'metalness' => 0.2
+        ];
+    }
+    return ['objects' => $objects, 'vertexCount' => count($rawVerts)];
 }
 
 $CONVENTIONS_DOC = "[3D Conventions: Y-Up, X-Right, Z-Forward. Rotation in Degrees [0-360]. Pivot at center [0,0,0]. Dimensions at scale 1: Box 1x1x1, Sphere d=1.5, Cylinder h=1.2 r=0.6, Capsule h=1.6 r=0.4, Cone h=1.4 r=0.7, Torus R=0.6 r=0.22, Pyramid h=1.4 base=1.2, Plane 1.6x1.6, Curved Tube along points.]";
@@ -617,6 +851,29 @@ $toolsList = [
         "name" => "clear_scene",
         "description" => "Clear all 3D objects and groups from the scene.",
         "inputSchema" => ["type" => "object", "properties" => (object)[]]
+    ],
+    [
+        "name" => "export_scene",
+        "description" => "Export the current 3D scene objects to standard Wavefront OBJ (.obj) or glTF 2.0 (.gltf) format. " . $CONVENTIONS_DOC,
+        "inputSchema" => [
+            "type" => "object",
+            "properties" => [
+                "format" => ["type" => "string", "enum" => ["obj", "gltf"], "description" => "Target format: 'obj' or 'gltf'"]
+            ]
+        ]
+    ],
+    [
+        "name" => "import_scene",
+        "description" => "Import 3D models into the scene from Wavefront OBJ (.obj) or glTF 2.0 (.gltf) text. " . $CONVENTIONS_DOC,
+        "inputSchema" => [
+            "type" => "object",
+            "properties" => [
+                "format" => ["type" => "string", "enum" => ["obj", "gltf"]],
+                "content" => ["type" => "string", "description" => "Raw Wavefront OBJ text or glTF 2.0 JSON string"],
+                "merge" => ["type" => "boolean", "description" => "Append to scene (true) or replace (false)"]
+            ],
+            "required" => ["content"]
+        ]
     ],
     [
         "name" => "hello",
@@ -1154,6 +1411,69 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
         return ["content" => [["type" => "text", "text" => "Cleared scene. Removed $c objects."]]];
     }
 
+    if ($name === 'export_scene') {
+        $fmt = strtolower(strval($args['format'] ?? 'obj'));
+        if ($fmt === 'gltf') {
+            $gltf = exportPhpSceneToGltf($objects, $groups);
+            $str = json_encode($gltf, JSON_PRETTY_PRINT);
+            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to glTF 2.0 (" . count($objects) . " objects):\n\n```json\n" . substr($str, 0, 1500) . "\n```"]]];
+        } else {
+            $objStr = exportPhpSceneToObj($objects);
+            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to Wavefront OBJ (" . count($objects) . " objects):\n\n```obj\n" . substr($objStr, 0, 1500) . "\n```"]]];
+        }
+    }
+
+    if ($name === 'import_scene') {
+        pushUndoState($undoFile, $sceneFile, $groupsFile);
+        $rawContent = trim(strval($args['content'] ?? ''));
+        if ($rawContent === '') throw new Exception("Missing 'content' parameter");
+        $isJson = ($rawContent[0] === '{' || $rawContent[0] === '[');
+        $fmt = strtolower(strval($args['format'] ?? ($isJson ? 'gltf' : 'obj')));
+        $merge = !isset($args['merge']) || (bool)$args['merge'];
+
+        if (!$merge) {
+            $objects = [];
+            $groups = [];
+        }
+
+        if ($fmt === 'gltf' || $isJson) {
+            $gltf = json_decode($rawContent, true);
+            if (!is_array($gltf)) throw new Exception("Invalid glTF JSON");
+            $imported = [];
+            if (!empty($gltf['extras']['objects']) && is_array($gltf['extras']['objects'])) {
+                $imported = $gltf['extras']['objects'];
+                if (!empty($gltf['extras']['groups']) && is_array($gltf['extras']['groups'])) {
+                    $groups = array_merge($groups, $gltf['extras']['groups']);
+                }
+            } elseif (!empty($gltf['nodes']) && is_array($gltf['nodes'])) {
+                foreach ($gltf['nodes'] as $idx => $n) {
+                    $ex = $n['extras'] ?? [];
+                    $imported[] = [
+                        'id' => $ex['id'] ?? ('obj-' . dechex(time()) . '-' . $idx),
+                        'name' => $n['name'] ?? ("Node_" . ($idx + 1)),
+                        'type' => $ex['type'] ?? 'box',
+                        'position' => $n['translation'] ?? ($ex['originalPosition'] ?? [0,1,0]),
+                        'rotation' => $ex['originalRotation'] ?? [0,0,0],
+                        'scale' => $n['scale'] ?? ($ex['originalScale'] ?? [1,1,1]),
+                        'color' => $ex['color'] ?? '#6366f1',
+                        'wireframe' => !empty($ex['wireframe']),
+                        'roughness' => 0.3,
+                        'metalness' => 0.2
+                    ];
+                }
+            }
+            $objects = array_merge($objects, $imported);
+            saveSceneObjects($sceneFile, $objects);
+            saveSceneGroups($groupsFile, $groups);
+            return ["content" => [["type" => "text", "text" => "Successfully imported " . count($imported) . " objects from glTF (Total: " . count($objects) . ")."]]];
+        } else {
+            $res = importPhpObjToScene($rawContent);
+            $objects = array_merge($objects, $res['objects']);
+            saveSceneObjects($sceneFile, $objects);
+            return ["content" => [["type" => "text", "text" => "Successfully imported " . count($res['objects']) . " objects (" . $res['vertexCount'] . " vertices) from OBJ."]]];
+        }
+    }
+
     throw new Exception("Tool not found: $name");
 }
 
@@ -1250,13 +1570,57 @@ if (preg_match('#/api/scene/attach/?$#', $uri)) {
     exit;
 }
 
+if (preg_match('#/api/scene/export/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $fmt = strtolower($_GET['format'] ?? 'obj');
+    $objs = getSceneObjects($sceneFile);
+    $grps = getSceneGroups($groupsFile);
+    if ($fmt === 'gltf') {
+        $gltf = exportPhpSceneToGltf($objs, $grps);
+        if (($_GET['download'] ?? '') === 'true') {
+            header('Content-Disposition: attachment; filename="scene.gltf"');
+            echo json_encode($gltf, JSON_PRETTY_PRINT);
+            exit;
+        }
+        echo json_encode(["success" => true, "format" => "gltf", "data" => $gltf]);
+    } else {
+        $objStr = exportPhpSceneToObj($objs);
+        if (($_GET['download'] ?? '') === 'true') {
+            header('Content-Type: text/plain; charset=utf-8');
+            header('Content-Disposition: attachment; filename="scene.obj"');
+            echo $objStr;
+            exit;
+        }
+        echo json_encode(["success" => true, "format" => "obj", "data" => $objStr]);
+    }
+    exit;
+}
+
+if (preg_match('#/api/scene/import/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $input = json_decode(file_get_contents('php://input'), true);
+    try {
+        $res = executeToolCall('import_scene', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+        echo json_encode([
+            "success" => true,
+            "message" => $res['content'][0]['text'] ?? 'Imported',
+            "objects" => getSceneObjects($sceneFile),
+            "groups" => getSceneGroups($groupsFile)
+        ]);
+    } catch (Exception $e) {
+        http_response_code(400);
+        echo json_encode(["success" => false, "error" => $e->getMessage()]);
+    }
+    exit;
+}
+
 if (preg_match('#/api/scene/render/?$#', $uri)) {
     header("Content-Type: application/json; charset=utf-8");
     $angle = $_GET['angle'] ?? 'isometric';
     $w = intval($_GET['width'] ?? 640) ?: 640;
     $h = intval($_GET['height'] ?? 480) ?: 480;
     $render = renderPhpScenePng(getSceneObjects($sceneFile), $angle, $w, $h);
-    echo json_encode(["success" => true, "render" => $render]);
+    echo json_encode(array_merge(["success" => true], $render));
     exit;
 }
 
