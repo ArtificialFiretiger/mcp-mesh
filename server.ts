@@ -8,24 +8,20 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  Scene3DObject,
+  SceneGroup,
+  SceneSnapshot,
+  computeBoundingBox,
+  AttachmentPoint,
+  SCENE_CONVENTIONS,
+} from './src/types.ts';
+import { renderSceneToPng } from './src/utils/softwareRenderer.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
 
-export interface Scene3DObject {
-  id: string;
-  name: string;
-  type: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane' | 'pyramid';
-  position: [number, number, number];
-  rotation: [number, number, number]; // in degrees
-  scale: [number, number, number];
-  color: string;
-  wireframe: boolean;
-  roughness: number;
-  metalness: number;
-}
-
-// In-memory scene store with initial demo primitives
+// In-memory 3D Scene State
 let sceneObjects: Scene3DObject[] = [
   {
     id: 'obj-cube-1',
@@ -52,18 +48,33 @@ let sceneObjects: Scene3DObject[] = [
     metalness: 0.8,
   },
   {
-    id: 'obj-pyramid-1',
-    name: 'Emerald Pyramid',
-    type: 'pyramid',
-    position: [2.5, 0.9, 0],
+    id: 'obj-capsule-1',
+    name: 'Emerald Capsule',
+    type: 'capsule',
+    position: [2.5, 1, 0],
     rotation: [0, 45, 0],
-    scale: [1.4, 1.8, 1.4],
+    scale: [1.4, 1.4, 1.4],
     color: '#10b981',
     wireframe: false,
     roughness: 0.4,
     metalness: 0.1,
   },
 ];
+
+let sceneGroups: SceneGroup[] = [];
+let savedSnapshots: SceneSnapshot[] = [];
+let undoHistory: { objects: Scene3DObject[]; groups: SceneGroup[] }[] = [];
+
+// Cache for high-res WebGL screenshot if browser sends one
+let latestWebGlScreenshot: string | null = null;
+
+function pushUndoState() {
+  undoHistory.push({
+    objects: JSON.parse(JSON.stringify(sceneObjects)),
+    groups: JSON.parse(JSON.stringify(sceneGroups)),
+  });
+  if (undoHistory.length > 30) undoHistory.shift();
+}
 
 interface LogEntry {
   id: string;
@@ -84,25 +95,11 @@ function addLog(type: LogEntry['type'], details: any) {
   if (requestLogs.length > 50) requestLogs.pop();
 }
 
-// Helper to calculate approximate geometry polygon stats
-function getObjectStats(obj: Scene3DObject) {
-  switch (obj.type) {
-    case 'box': return { vertices: 24, faces: 12 };
-    case 'sphere': return { vertices: 482, faces: 960 };
-    case 'cylinder': return { vertices: 66, faces: 64 };
-    case 'cone': return { vertices: 34, faces: 64 };
-    case 'torus': return { vertices: 288, faces: 576 };
-    case 'plane': return { vertices: 4, faces: 2 };
-    case 'pyramid': return { vertices: 5, faces: 4 };
-    default: return { vertices: 8, faces: 6 };
-  }
-}
-
 async function createServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '20mb' }));
 
-  // Global CORS headers for Claude, Gemini, and external MCP clients
+  // Global CORS headers
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
@@ -113,11 +110,11 @@ async function createServer() {
     next();
   });
 
-  // Create MCP Server with 3D Editor & Hello tools
+  // Create MCP Server instance
   const mcpServer = new Server(
     {
-      name: "mcp-3d-editor-server",
-      version: "1.1.0",
+      name: "mcp-3d-scene-server",
+      version: "2.0.0",
     },
     {
       capabilities: {
@@ -126,57 +123,145 @@ async function createServer() {
     }
   );
 
+  // Documented conventions banner to prepend to tool descriptions
+  const CONVENTIONS_DOC = `[3D Conventions: Y-Up, X-Right, Z-Forward. Rotation in Degrees [0-360]. Pivot at center [0,0,0]. Dimensions at scale 1: Box 1x1x1, Sphere d=1.5, Cylinder h=1.2 r=0.6, Capsule h=1.6 r=0.4, Cone h=1.4 r=0.7, Torus R=0.6 r=0.22, Pyramid h=1.4 base=1.2, Plane 1.6x1.6, Curved Tube along points.]`;
+
   const toolsList = [
     {
-      name: "hello",
-      description: "Returns a friendly hello response.",
+      name: "render_scene",
+      description: `Render and return a PNG screenshot image of the 3D scene from a specified camera angle. Essential for visually verifying model alignment, spotting floating ears, detached necks, or checking proportions. ${CONVENTIONS_DOC}`,
       inputSchema: {
         type: "object",
         properties: {
-          name: {
+          camera_angle: {
             type: "string",
-            description: "Optional name to say hello to",
+            enum: ["isometric", "front", "side", "top", "three-quarters", "back"],
+            description: "Camera preset view angle (default: 'isometric')",
+          },
+          camera_position: {
+            type: "array",
+            items: { type: "number" },
+            description: "Optional custom [x, y, z] camera coordinate override",
+          },
+          camera_target: {
+            type: "array",
+            items: { type: "number" },
+            description: "Optional [x, y, z] lookAt target (default: [0, 1.2, 0])",
+          },
+          width: {
+            type: "number",
+            description: "Render width in pixels (default: 640)",
+          },
+          height: {
+            type: "number",
+            description: "Render height in pixels (default: 480)",
           },
         },
       },
     },
     {
+      name: "batch_add_objects",
+      description: `Add multiple 3D objects in a single call (e.g. entire animals, reindeer, characters with body, legs, neck, head, antlers). Optionally auto-assigns all created shapes to a named group. ${CONVENTIONS_DOC}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          group_name: {
+            type: "string",
+            description: "Optional group name to bundle all created objects into (e.g. 'Reindeer')",
+          },
+          objects: {
+            type: "array",
+            description: "Array of object definitions to create",
+            items: {
+              type: "object",
+              properties: {
+                type: {
+                  type: "string",
+                  enum: ["box", "sphere", "cylinder", "cone", "capsule", "torus", "plane", "pyramid", "curved_tube"],
+                  description: "Primitive shape type",
+                },
+                name: { type: "string", description: "Name (e.g. 'Antler Left', 'Leg FL')" },
+                color: { type: "string", description: "Hex color code, e.g. '#78350f'" },
+                position: { type: "array", items: { type: "number" }, description: "[x, y, z] position coordinates" },
+                rotation: { type: "array", items: { type: "number" }, description: "[rx, ry, rz] in DEGREES" },
+                scale: { type: "array", items: { type: "number" }, description: "[sx, sy, sz] scale factor" },
+                wireframe: { type: "boolean", description: "Whether to render wireframe polygon edges" },
+                points: {
+                  type: "array",
+                  items: { type: "array", items: { type: "number" } },
+                  description: "For curved_tube: list of 3D control points [[x,y,z], ...]",
+                },
+              },
+              required: ["type"],
+            },
+          },
+        },
+        required: ["objects"],
+      },
+    },
+    {
+      name: "attach_object",
+      description: `Automatically align and attach an object to another object using connection points (e.g. attach bottom of antler to top of head). Removes coordinate guesswork. ${CONVENTIONS_DOC}`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          source_id: {
+            type: "string",
+            description: "ID or name of the object to move (e.g. antler)",
+          },
+          target_id: {
+            type: "string",
+            description: "ID or name of the reference object (e.g. head)",
+          },
+          source_point: {
+            type: "string",
+            enum: ["top", "bottom", "center", "left", "right", "front", "back"],
+            description: "Attachment point on the source object (e.g. 'bottom')",
+          },
+          target_point: {
+            type: "string",
+            enum: ["top", "bottom", "center", "left", "right", "front", "back"],
+            description: "Attachment point on the target object (e.g. 'top')",
+          },
+          offset: {
+            type: "array",
+            items: { type: "number" },
+            description: "Optional [dx, dy, dz] fine-tuning adjustment offset",
+          },
+        },
+        required: ["source_id", "target_id", "source_point", "target_point"],
+      },
+    },
+    {
+      name: "list_objects",
+      description: `List all 3D objects currently in the scene with full transforms (position, rotation in degrees, scale), colors, parent group, and calculated 3D bounding boxes and connection points. ${CONVENTIONS_DOC}`,
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
       name: "add_object",
-      description: "Add a 3D primitive polygon object (box, sphere, cylinder, cone, torus, plane, pyramid) to the 3D scene.",
+      description: `Add a single 3D primitive polygon object. Supports box, sphere, cylinder, cone, capsule, torus, plane, pyramid, and curved_tube. ${CONVENTIONS_DOC}`,
       inputSchema: {
         type: "object",
         properties: {
           type: {
             type: "string",
-            enum: ["box", "sphere", "cylinder", "cone", "torus", "plane", "pyramid"],
-            description: "The primitive geometry type",
+            enum: ["box", "sphere", "cylinder", "cone", "capsule", "torus", "plane", "pyramid", "curved_tube"],
+            description: "Primitive shape type",
           },
-          name: {
-            type: "string",
-            description: "Label or title for the object",
-          },
-          color: {
-            type: "string",
-            description: "Hex color code, e.g. '#6366f1' or '#ef4444'",
-          },
-          position: {
+          name: { type: "string", description: "Label or title" },
+          color: { type: "string", description: "Hex color code, e.g. '#6366f1'" },
+          position: { type: "array", items: { type: "number" }, description: "[x, y, z] coordinates" },
+          rotation: { type: "array", items: { type: "number" }, description: "[rx, ry, rz] in DEGREES" },
+          scale: { type: "array", items: { type: "number" }, description: "[sx, sy, sz] scale factor" },
+          wireframe: { type: "boolean", description: "Toggle wireframe display" },
+          group_id: { type: "string", description: "Optional group ID or name" },
+          points: {
             type: "array",
-            items: { type: "number" },
-            description: "[x, y, z] position coordinates",
-          },
-          scale: {
-            type: "array",
-            items: { type: "number" },
-            description: "[x, y, z] scale multiplier",
-          },
-          rotation: {
-            type: "array",
-            items: { type: "number" },
-            description: "[x, y, z] rotation in degrees",
-          },
-          wireframe: {
-            type: "boolean",
-            description: "Whether to render wireframe polygon edges",
+            items: { type: "array", items: { type: "number" } },
+            description: "For curved_tube: list of 3D control points [[x,y,z], ...]",
           },
         },
         required: ["type"],
@@ -184,58 +269,127 @@ async function createServer() {
     },
     {
       name: "modify_object",
-      description: "Modify an existing 3D object's position, rotation, scale, color, or wireframe by id or name.",
+      description: `Edit position, rotation (in degrees), scale, color, or wireframe of an existing 3D object by ID or name. ${CONVENTIONS_DOC}`,
       inputSchema: {
         type: "object",
         properties: {
-          id: {
-            type: "string",
-            description: "The ID or name of the 3D object to edit",
-          },
-          position: {
-            type: "array",
-            items: { type: "number" },
-            description: "New [x, y, z] position coordinates",
-          },
-          rotation: {
-            type: "array",
-            items: { type: "number" },
-            description: "New [x, y, z] rotation in degrees",
-          },
-          scale: {
-            type: "array",
-            items: { type: "number" },
-            description: "New [x, y, z] scale",
-          },
-          color: {
-            type: "string",
-            description: "New hex color code",
-          },
-          wireframe: {
-            type: "boolean",
-            description: "Toggle wireframe polygon display",
-          },
+          id: { type: "string", description: "Object ID or name" },
+          name: { type: "string", description: "New name" },
+          position: { type: "array", items: { type: "number" }, description: "New [x, y, z] position" },
+          rotation: { type: "array", items: { type: "number" }, description: "New [rx, ry, rz] in DEGREES" },
+          scale: { type: "array", items: { type: "number" }, description: "New [sx, sy, sz] scale" },
+          color: { type: "string", description: "New hex color" },
+          wireframe: { type: "boolean", description: "Toggle wireframe" },
         },
         required: ["id"],
       },
     },
     {
       name: "delete_object",
-      description: "Delete a 3D object from the scene by its id or name.",
+      description: `Delete an object from the scene by its ID or name.`,
       inputSchema: {
         type: "object",
         properties: {
-          id: {
-            type: "string",
-            description: "The ID or name of the object to remove",
-          },
+          id: { type: "string", description: "Object ID or name" },
         },
         required: ["id"],
       },
     },
     {
-      name: "list_objects",
-      description: "List all 3D objects currently in the scene with their polygon types, positions, colors, and transforms.",
+      name: "create_group",
+      description: `Group multiple objects together (e.g. 'Reindeer', 'Antlers') so they can be transformed, duplicated, or deleted as a unit.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Group name (e.g. 'Reindeer')" },
+          object_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "List of object IDs or names to include in the group",
+          },
+        },
+        required: ["name", "object_ids"],
+      },
+    },
+    {
+      name: "transform_group",
+      description: `Move, rotate, or scale an entire group and all its child objects together (e.g. move the whole animal).`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          group_id_or_name: { type: "string", description: "Group ID or name" },
+          offset_position: { type: "array", items: { type: "number" }, description: "[dx, dy, dz] delta translation" },
+          offset_rotation: { type: "array", items: { type: "number" }, description: "[drx, dry, drz] delta rotation in DEGREES" },
+          scale_multiplier: { type: "number", description: "Uniform scale multiplier" },
+        },
+        required: ["group_id_or_name"],
+      },
+    },
+    {
+      name: "duplicate_group",
+      description: `Duplicate an entire group and all its children with a position offset (e.g. clone a reindeer to create a herd).`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          group_id_or_name: { type: "string", description: "Group ID or name to clone" },
+          new_group_name: { type: "string", description: "Name for the duplicated group" },
+          offset: { type: "array", items: { type: "number" }, description: "[dx, dy, dz] offset to place the copy" },
+        },
+        required: ["group_id_or_name"],
+      },
+    },
+    {
+      name: "delete_group",
+      description: `Delete a group and all its member objects.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          group_id_or_name: { type: "string", description: "Group ID or name to delete" },
+        },
+        required: ["group_id_or_name"],
+      },
+    },
+    {
+      name: "list_groups",
+      description: `List all groups and their member objects.`,
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
+      name: "save_snapshot",
+      description: `Save a named snapshot of the current 3D scene (e.g. 'before_antlers') to safely try experimental changes.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Snapshot label or title" },
+        },
+        required: ["name"],
+      },
+    },
+    {
+      name: "restore_snapshot",
+      description: `Restore the 3D scene from a previously saved snapshot.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Snapshot label to restore" },
+        },
+        required: ["name"],
+      },
+    },
+    {
+      name: "undo",
+      description: `Revert the 3D scene to the state before the last modifying operation.`,
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
+      name: "list_snapshots",
+      description: `List all saved scene snapshots.`,
       inputSchema: {
         type: "object",
         properties: {},
@@ -243,10 +397,20 @@ async function createServer() {
     },
     {
       name: "clear_scene",
-      description: "Clear and remove all 3D objects from the scene.",
+      description: `Clear all 3D objects and groups from the scene.`,
       inputSchema: {
         type: "object",
         properties: {},
+      },
+    },
+    {
+      name: "hello",
+      description: `Returns a friendly hello response.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Optional name" },
+        },
       },
     },
   ];
@@ -256,7 +420,7 @@ async function createServer() {
     return { tools: toolsList };
   });
 
-  // Tool execution logic
+  // Central Tool Executor
   const executeToolCall = (name: string, args: any) => {
     if (name === "hello" || name === "say_hello") {
       const rawName = args?.name ? String(args.name).trim() : '';
@@ -264,91 +428,309 @@ async function createServer() {
       return { content: [{ type: "text", text }] };
     }
 
-    if (name === "add_object") {
-      const type = (args?.type || 'box').toLowerCase() as Scene3DObject['type'];
-      const id = 'obj-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
-      const objName = args?.name || `${type.charAt(0).toUpperCase() + type.slice(1)} ${sceneObjects.length + 1}`;
-      const color = args?.color || '#6366f1';
-      
-      const pos: [number, number, number] = Array.isArray(args?.position) && args.position.length >= 3
-        ? [Number(args.position[0]), Number(args.position[1]), Number(args.position[2])]
-        : [(Math.random() - 0.5) * 4, 1, (Math.random() - 0.5) * 2];
+    if (name === "render_scene") {
+      const angle = args?.camera_angle || 'isometric';
+      const w = Number(args?.width) || 640;
+      const h = Number(args?.height) || 480;
 
-      const rot: [number, number, number] = Array.isArray(args?.rotation) && args.rotation.length >= 3
-        ? [Number(args.rotation[0]), Number(args.rotation[1]), Number(args.rotation[2])]
-        : [0, 0, 0];
+      const render = renderSceneToPng(sceneObjects, {
+        cameraAngle: angle,
+        cameraPosition: args?.camera_position,
+        cameraTarget: args?.camera_target,
+        width: w,
+        height: h,
+      });
 
-      let scale: [number, number, number] = [1, 1, 1];
-      if (Array.isArray(args?.scale) && args.scale.length >= 3) {
-        scale = [Number(args.scale[0]), Number(args.scale[1]), Number(args.scale[2])];
-      } else if (typeof args?.scale === 'number') {
-        scale = [args.scale, args.scale, args.scale];
+      return {
+        content: [
+          {
+            type: "image",
+            data: render.base64,
+            mimeType: "image/png",
+          },
+          {
+            type: "text",
+            text: `Rendered 3D Scene (${sceneObjects.length} objects) from '${angle}' angle at [${render.cameraPosition.join(', ')}] looking at [${render.cameraTarget.join(', ')}].\n\n![3D Scene Render](${render.dataUrl})`,
+          },
+        ],
+      };
+    }
+
+    if (name === "batch_add_objects") {
+      pushUndoState();
+      const rawList = Array.isArray(args?.objects) ? args.objects : [];
+      if (rawList.length === 0) {
+        throw new Error("No objects provided in 'objects' array");
       }
 
-      const newObj: Scene3DObject = {
-        id,
-        name: objName,
-        type,
-        position: pos,
-        rotation: rot,
-        scale,
-        color,
-        wireframe: Boolean(args?.wireframe),
-        roughness: 0.3,
-        metalness: 0.2,
-      };
+      let group: SceneGroup | null = null;
+      if (args?.group_name) {
+        group = {
+          id: 'grp-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6),
+          name: String(args.group_name),
+          objectIds: [],
+        };
+        sceneGroups.push(group);
+      }
 
-      sceneObjects.push(newObj);
-      const stats = getObjectStats(newObj);
+      const created: Scene3DObject[] = [];
+      rawList.forEach((spec: any, idx: number) => {
+        const type = (spec.type || 'box').toLowerCase();
+        const id = 'obj-' + Date.now().toString(36) + '-' + idx + '-' + Math.random().toString(36).substring(2, 5);
+        const objName = spec.name || `${type.charAt(0).toUpperCase() + type.slice(1)} ${sceneObjects.length + 1}`;
+        const color = spec.color || '#6366f1';
+        const position = Array.isArray(spec.position) ? [Number(spec.position[0]), Number(spec.position[1]), Number(spec.position[2])] : [0, 1, 0];
+        const rotation = Array.isArray(spec.rotation) ? [Number(spec.rotation[0]), Number(spec.rotation[1]), Number(spec.rotation[2])] : [0, 0, 0];
+        const scale = Array.isArray(spec.scale) ? [Number(spec.scale[0]), Number(spec.scale[1]), Number(spec.scale[2])] : [1, 1, 1];
+
+        const newObj: Scene3DObject = {
+          id,
+          name: objName,
+          type: type as any,
+          position: position as any,
+          rotation: rotation as any,
+          scale: scale as any,
+          color,
+          wireframe: Boolean(spec.wireframe),
+          roughness: 0.3,
+          metalness: 0.2,
+          groupId: group?.id,
+          points: spec.points,
+        };
+
+        sceneObjects.push(newObj);
+        created.push(newObj);
+        if (group) group.objectIds.push(newObj.id);
+      });
+
+      const summary = created.map(o => `'${o.name}' [${o.id}]`).join(', ');
       return {
         content: [{
           type: "text",
-          text: `Added 3D object '${newObj.name}' (${newObj.type}) with ID '${newObj.id}' at [${pos.join(', ')}]. Polygons: ${stats.faces} faces, ${stats.vertices} vertices.`,
+          text: `Batch added ${created.length} objects successfully${group ? ` into group '${group.name}' [${group.id}]` : ''}: ${summary}. Total scene objects: ${sceneObjects.length}.`,
         }],
       };
     }
 
-    if (name === "modify_object") {
-      const targetId = String(args?.id || '').toLowerCase();
-      const obj = sceneObjects.find(o => o.id.toLowerCase() === targetId || o.name.toLowerCase() === targetId);
-      if (!obj) {
-        throw new Error(`Object not found with id or name '${args?.id}'`);
-      }
+    if (name === "attach_object") {
+      pushUndoState();
+      const sourceId = String(args?.source_id || '').toLowerCase();
+      const targetId = String(args?.target_id || '').toLowerCase();
 
-      if (Array.isArray(args?.position) && args.position.length >= 3) {
-        obj.position = [Number(args.position[0]), Number(args.position[1]), Number(args.position[2])];
-      }
-      if (Array.isArray(args?.rotation) && args.rotation.length >= 3) {
-        obj.rotation = [Number(args.rotation[0]), Number(args.rotation[1]), Number(args.rotation[2])];
-      }
-      if (Array.isArray(args?.scale) && args.scale.length >= 3) {
-        obj.scale = [Number(args.scale[0]), Number(args.scale[1]), Number(args.scale[2])];
-      }
-      if (args?.color) obj.color = String(args.color);
-      if (typeof args?.wireframe === 'boolean') obj.wireframe = args.wireframe;
-      if (args?.name) obj.name = String(args.name);
+      const sourceObj = sceneObjects.find(o => o.id.toLowerCase() === sourceId || o.name.toLowerCase() === sourceId);
+      const targetObj = sceneObjects.find(o => o.id.toLowerCase() === targetId || o.name.toLowerCase() === targetId);
+
+      if (!sourceObj) throw new Error(`Source object not found: '${args?.source_id}'`);
+      if (!targetObj) throw new Error(`Target object not found: '${args?.target_id}'`);
+
+      const sourcePoint = (args?.source_point || 'bottom').toLowerCase() as AttachmentPoint;
+      const targetPoint = (args?.target_point || 'top').toLowerCase() as AttachmentPoint;
+      const offset = Array.isArray(args?.offset) ? [Number(args.offset[0]), Number(args.offset[1]), Number(args.offset[2])] : [0, 0, 0];
+
+      const srcBBox = computeBoundingBox(sourceObj);
+      const tgtBBox = computeBoundingBox(targetObj);
+
+      const srcPt = srcBBox.attachmentPoints[sourcePoint] || srcBBox.center;
+      const tgtPt = tgtBBox.attachmentPoints[targetPoint] || tgtBBox.center;
+
+      // Delta: how far source pivot must move so that srcPt equals tgtPt
+      const deltaX = tgtPt[0] - srcPt[0] + offset[0];
+      const deltaY = tgtPt[1] - srcPt[1] + offset[1];
+      const deltaZ = tgtPt[2] - srcPt[2] + offset[2];
+
+      sourceObj.position = [
+        Math.round((sourceObj.position[0] + deltaX) * 100) / 100,
+        Math.round((sourceObj.position[1] + deltaY) * 100) / 100,
+        Math.round((sourceObj.position[2] + deltaZ) * 100) / 100,
+      ];
 
       return {
         content: [{
           type: "text",
-          text: `Updated 3D object '${obj.name}' (ID: ${obj.id}). Position: [${obj.position.join(', ')}], Color: ${obj.color}, Wireframe: ${obj.wireframe}.`,
+          text: `Attached '${sourceObj.name}' (${sourcePoint}) to '${targetObj.name}' (${targetPoint}). New position for '${sourceObj.name}': [${sourceObj.position.join(', ')}].`,
         }],
       };
     }
 
-    if (name === "delete_object") {
-      const targetId = String(args?.id || '').toLowerCase();
-      const index = sceneObjects.findIndex(o => o.id.toLowerCase() === targetId || o.name.toLowerCase() === targetId);
-      if (index === -1) {
-        throw new Error(`Object not found with id or name '${args?.id}'`);
-      }
-      const removed = sceneObjects.splice(index, 1)[0];
+    if (name === "create_group") {
+      pushUndoState();
+      const grpName = String(args?.name || 'New Group');
+      const objIds = (args?.object_ids || []).map((s: string) => String(s).toLowerCase());
+      const matched = sceneObjects.filter(o => objIds.includes(o.id.toLowerCase()) || objIds.includes(o.name.toLowerCase()));
+
+      const newGroup: SceneGroup = {
+        id: 'grp-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6),
+        name: grpName,
+        objectIds: matched.map(o => o.id),
+      };
+
+      matched.forEach(o => { o.groupId = newGroup.id; });
+      sceneGroups.push(newGroup);
+
       return {
         content: [{
           type: "text",
-          text: `Deleted 3D object '${removed.name}' (ID: ${removed.id}) from scene. Remaining objects: ${sceneObjects.length}.`,
+          text: `Created group '${newGroup.name}' (ID: ${newGroup.id}) containing ${matched.length} objects: ${matched.map(o => o.name).join(', ')}.`,
         }],
       };
+    }
+
+    if (name === "transform_group") {
+      pushUndoState();
+      const target = String(args?.group_id_or_name || '').toLowerCase();
+      const group = sceneGroups.find(g => g.id.toLowerCase() === target || g.name.toLowerCase() === target);
+      if (!group) throw new Error(`Group not found: '${args?.group_id_or_name}'`);
+
+      const dx = args?.offset_position?.[0] || 0;
+      const dy = args?.offset_position?.[1] || 0;
+      const dz = args?.offset_position?.[2] || 0;
+      const drx = args?.offset_rotation?.[0] || 0;
+      const dry = args?.offset_rotation?.[1] || 0;
+      const drz = args?.offset_rotation?.[2] || 0;
+      const sm = Number(args?.scale_multiplier) || 1;
+
+      const members = sceneObjects.filter(o => group.objectIds.includes(o.id));
+      members.forEach(o => {
+        o.position = [o.position[0] + dx, o.position[1] + dy, o.position[2] + dz];
+        o.rotation = [(o.rotation[0] + drx) % 360, (o.rotation[1] + dry) % 360, (o.rotation[2] + drz) % 360];
+        if (sm !== 1) {
+          o.scale = [o.scale[0] * sm, o.scale[1] * sm, o.scale[2] * sm];
+        }
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: `Transformed group '${group.name}' (${members.length} objects). Position offset: [${dx}, ${dy}, ${dz}], Rotation offset: [${drx}, ${dry}, ${drz}] deg, Scale multiplier: ${sm}.`,
+        }],
+      };
+    }
+
+    if (name === "duplicate_group") {
+      pushUndoState();
+      const target = String(args?.group_id_or_name || '').toLowerCase();
+      const group = sceneGroups.find(g => g.id.toLowerCase() === target || g.name.toLowerCase() === target);
+      if (!group) throw new Error(`Group not found: '${args?.group_id_or_name}'`);
+
+      const offset = Array.isArray(args?.offset) ? [Number(args.offset[0]), Number(args.offset[1]), Number(args.offset[2])] : [5, 0, 0];
+      const newName = args?.new_group_name || `${group.name} (Copy)`;
+
+      const newGroup: SceneGroup = {
+        id: 'grp-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6),
+        name: newName,
+        objectIds: [],
+      };
+
+      const members = sceneObjects.filter(o => group.objectIds.includes(o.id));
+      const clonedMembers: Scene3DObject[] = [];
+
+      members.forEach(orig => {
+        const cloneId = 'obj-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
+        const cloneObj: Scene3DObject = {
+          ...JSON.parse(JSON.stringify(orig)),
+          id: cloneId,
+          name: `${orig.name} (Copy)`,
+          groupId: newGroup.id,
+          position: [orig.position[0] + offset[0], orig.position[1] + offset[1], orig.position[2] + offset[2]],
+        };
+        sceneObjects.push(cloneObj);
+        newGroup.objectIds.push(cloneId);
+        clonedMembers.push(cloneObj);
+      });
+
+      sceneGroups.push(newGroup);
+
+      return {
+        content: [{
+          type: "text",
+          text: `Duplicated group '${group.name}' to '${newGroup.name}' (ID: ${newGroup.id}) with offset [${offset.join(', ')}]. Cloned ${clonedMembers.length} objects.`,
+        }],
+      };
+    }
+
+    if (name === "delete_group") {
+      pushUndoState();
+      const target = String(args?.group_id_or_name || '').toLowerCase();
+      const gIndex = sceneGroups.findIndex(g => g.id.toLowerCase() === target || g.name.toLowerCase() === target);
+      if (gIndex === -1) throw new Error(`Group not found: '${args?.group_id_or_name}'`);
+
+      const group = sceneGroups.splice(gIndex, 1)[0];
+      const countBefore = sceneObjects.length;
+      sceneObjects = sceneObjects.filter(o => !group.objectIds.includes(o.id));
+      const removedCount = countBefore - sceneObjects.length;
+
+      return {
+        content: [{
+          type: "text",
+          text: `Deleted group '${group.name}' and its ${removedCount} member objects.`,
+        }],
+      };
+    }
+
+    if (name === "list_groups") {
+      if (sceneGroups.length === 0) {
+        return { content: [{ type: "text", text: `No groups created yet. Use 'create_group' or 'batch_add_objects' with group_name.` }] };
+      }
+      const summary = sceneGroups.map(g => `- [${g.id}] '${g.name}': ${g.objectIds.length} objects`).join('\n');
+      return { content: [{ type: "text", text: `Scene Groups (${sceneGroups.length}):\n${summary}` }] };
+    }
+
+    if (name === "save_snapshot") {
+      const snapName = String(args?.name || `Snapshot ${savedSnapshots.length + 1}`);
+      const snap: SceneSnapshot = {
+        id: 'snap-' + Date.now().toString(36),
+        name: snapName,
+        timestamp: new Date().toISOString(),
+        objects: JSON.parse(JSON.stringify(sceneObjects)),
+        groups: JSON.parse(JSON.stringify(sceneGroups)),
+      };
+      savedSnapshots.push(snap);
+      return {
+        content: [{
+          type: "text",
+          text: `Saved snapshot '${snap.name}' (ID: ${snap.id}) containing ${snap.objects.length} objects and ${snap.groups.length} groups.`,
+        }],
+      };
+    }
+
+    if (name === "restore_snapshot") {
+      pushUndoState();
+      const target = String(args?.name || '').toLowerCase();
+      const snap = savedSnapshots.find(s => s.name.toLowerCase() === target || s.id.toLowerCase() === target);
+      if (!snap) throw new Error(`Snapshot not found: '${args?.name}'`);
+
+      sceneObjects = JSON.parse(JSON.stringify(snap.objects));
+      sceneGroups = JSON.parse(JSON.stringify(snap.groups));
+
+      return {
+        content: [{
+          type: "text",
+          text: `Restored scene from snapshot '${snap.name}' (${sceneObjects.length} objects, ${sceneGroups.length} groups).`,
+        }],
+      };
+    }
+
+    if (name === "undo") {
+      if (undoHistory.length === 0) {
+        throw new Error("No undo history available.");
+      }
+      const previous = undoHistory.pop()!;
+      sceneObjects = previous.objects;
+      sceneGroups = previous.groups;
+      return {
+        content: [{
+          type: "text",
+          text: `Reverted to previous state. Scene now has ${sceneObjects.length} objects.`,
+        }],
+      };
+    }
+
+    if (name === "list_snapshots") {
+      if (savedSnapshots.length === 0) {
+        return { content: [{ type: "text", text: `No snapshots saved yet. Use 'save_snapshot' to bookmark scene states.` }] };
+      }
+      const summary = savedSnapshots.map(s => `- '${s.name}' [${s.id}] saved at ${new Date(s.timestamp).toLocaleTimeString()} (${s.objects.length} objects)`).join('\n');
+      return { content: [{ type: "text", text: `Saved Snapshots (${savedSnapshots.length}):\n${summary}` }] };
     }
 
     if (name === "list_objects") {
@@ -356,14 +738,23 @@ async function createServer() {
         return {
           content: [{
             type: "text",
-            text: `Scene is currently empty. Use 'add_object' to add primitive polygon meshes.`,
+            text: `Scene is currently empty. Use 'add_object' or 'batch_add_objects' to add 3D primitive polygon meshes.`,
           }],
         };
       }
+
       const summary = sceneObjects.map(o => {
-        const stats = getObjectStats(o);
-        return `- [${o.id}] '${o.name}' (${o.type}) | pos:[${o.position.join(',')}] | rot:[${o.rotation.join(',')}] | scale:[${o.scale.join(',')}] | color:${o.color} | ${stats.faces} faces`;
-      }).join('\n');
+        const bbox = computeBoundingBox(o);
+        const grp = sceneGroups.find(g => g.id === o.groupId);
+        return [
+          `- [${o.id}] '${o.name}' (${o.type})${grp ? ` in Group '${grp.name}'` : ''}`,
+          `  Transform: Pos [${o.position.join(', ')}] | Rot [${o.rotation.join(', ')}] deg | Scale [${o.scale.join(', ')}]`,
+          `  Color: ${o.color} | Wireframe: ${o.wireframe}`,
+          `  BoundingBox: Min [${bbox.min.join(', ')}] | Max [${bbox.max.join(', ')}] | Size [${bbox.size.join(', ')}]`,
+          `  Attachment Points: Top [${bbox.attachmentPoints.top.join(', ')}] | Bottom [${bbox.attachmentPoints.bottom.join(', ')}] | Center [${bbox.attachmentPoints.center.join(', ')}]`,
+        ].join('\n');
+      }).join('\n\n');
+
       return {
         content: [{
           type: "text",
@@ -372,13 +763,100 @@ async function createServer() {
       };
     }
 
-    if (name === "clear_scene") {
-      const count = sceneObjects.length;
-      sceneObjects = [];
+    if (name === "add_object") {
+      pushUndoState();
+      const type = (args?.type || 'box').toLowerCase();
+      const id = 'obj-' + Date.now().toString(36) + '-' + Math.random().toString(36).substring(2, 6);
+      const objName = args?.name || `${type.charAt(0).toUpperCase() + type.slice(1)} ${sceneObjects.length + 1}`;
+      const color = args?.color || '#6366f1';
+      const pos = Array.isArray(args?.position) ? [Number(args.position[0]), Number(args.position[1]), Number(args.position[2])] : [(Math.random() - 0.5) * 4, 1, (Math.random() - 0.5) * 2];
+      const rot = Array.isArray(args?.rotation) ? [Number(args.rotation[0]), Number(args.rotation[1]), Number(args.rotation[2])] : [0, 0, 0];
+      const scale = Array.isArray(args?.scale) ? [Number(args.scale[0]), Number(args.scale[1]), Number(args.scale[2])] : [1, 1, 1];
+
+      let groupId: string | undefined = undefined;
+      if (args?.group_id) {
+        const g = sceneGroups.find(grp => grp.id.toLowerCase() === String(args.group_id).toLowerCase() || grp.name.toLowerCase() === String(args.group_id).toLowerCase());
+        if (g) {
+          groupId = g.id;
+          g.objectIds.push(id);
+        }
+      }
+
+      const newObj: Scene3DObject = {
+        id,
+        name: objName,
+        type: type as any,
+        position: pos as any,
+        rotation: rot as any,
+        scale: scale as any,
+        color,
+        wireframe: Boolean(args?.wireframe),
+        roughness: 0.3,
+        metalness: 0.2,
+        groupId,
+        points: args?.points,
+      };
+
+      sceneObjects.push(newObj);
+      const bbox = computeBoundingBox(newObj);
       return {
         content: [{
           type: "text",
-          text: `Cleared scene. Removed ${count} objects.`,
+          text: `Added 3D object '${newObj.name}' (${newObj.type}) [${newObj.id}]. Position: [${pos.join(', ')}], BoundingBox Size: [${bbox.size.join(', ')}].`,
+        }],
+      };
+    }
+
+    if (name === "modify_object") {
+      pushUndoState();
+      const targetId = String(args?.id || '').toLowerCase();
+      const obj = sceneObjects.find(o => o.id.toLowerCase() === targetId || o.name.toLowerCase() === targetId);
+      if (!obj) throw new Error(`Object not found with id or name '${args?.id}'`);
+
+      if (Array.isArray(args?.position)) obj.position = [Number(args.position[0]), Number(args.position[1]), Number(args.position[2])];
+      if (Array.isArray(args?.rotation)) obj.rotation = [Number(args.rotation[0]), Number(args.rotation[1]), Number(args.rotation[2])];
+      if (Array.isArray(args?.scale)) obj.scale = [Number(args.scale[0]), Number(args.scale[1]), Number(args.scale[2])];
+      if (args?.color) obj.color = String(args.color);
+      if (typeof args?.wireframe === 'boolean') obj.wireframe = args.wireframe;
+      if (args?.name) obj.name = String(args.name);
+
+      const bbox = computeBoundingBox(obj);
+      return {
+        content: [{
+          type: "text",
+          text: `Updated 3D object '${obj.name}' [${obj.id}]. Position: [${obj.position.join(', ')}], Rotation: [${obj.rotation.join(', ')}] deg, Scale: [${obj.scale.join(', ')}], BoundingBox: Min [${bbox.min.join(', ')}] Max [${bbox.max.join(', ')}].`,
+        }],
+      };
+    }
+
+    if (name === "delete_object") {
+      pushUndoState();
+      const targetId = String(args?.id || '').toLowerCase();
+      const index = sceneObjects.findIndex(o => o.id.toLowerCase() === targetId || o.name.toLowerCase() === targetId);
+      if (index === -1) throw new Error(`Object not found with id '${args?.id}'`);
+
+      const removed = sceneObjects.splice(index, 1)[0];
+      sceneGroups.forEach(g => {
+        g.objectIds = g.objectIds.filter(id => id !== removed.id);
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: `Deleted 3D object '${removed.name}' [${removed.id}] from scene. Remaining objects: ${sceneObjects.length}.`,
+        }],
+      };
+    }
+
+    if (name === "clear_scene") {
+      pushUndoState();
+      const count = sceneObjects.length;
+      sceneObjects = [];
+      sceneGroups = [];
+      return {
+        content: [{
+          type: "text",
+          text: `Cleared scene. Removed ${count} objects and all groups.`,
         }],
       };
     }
@@ -455,51 +933,27 @@ async function createServer() {
           result: {
             protocolVersion: "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: "mcp-3d-editor-server", version: "1.1.0" },
+            serverInfo: { name: "mcp-3d-scene-server", version: "2.0.0" },
           },
         };
       }
 
-      if (method === "notifications/initialized" || method === "initialized") {
-        return null;
-      }
-
-      if (method === "ping") {
-        return { jsonrpc: "2.0", id: id ?? 1, result: {} };
-      }
-
-      if (method === "tools/list") {
-        return {
-          jsonrpc: "2.0",
-          id: id ?? 1,
-          result: { tools: toolsList },
-        };
-      }
+      if (method === "notifications/initialized" || method === "initialized") return null;
+      if (method === "ping") return { jsonrpc: "2.0", id: id ?? 1, result: {} };
+      if (method === "tools/list") return { jsonrpc: "2.0", id: id ?? 1, result: { tools: toolsList } };
 
       if (method === "tools/call") {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         try {
           const result = executeToolCall(toolName, toolArgs);
-          return {
-            jsonrpc: "2.0",
-            id: id ?? 1,
-            result,
-          };
+          return { jsonrpc: "2.0", id: id ?? 1, result };
         } catch (err: any) {
-          return {
-            jsonrpc: "2.0",
-            id: id ?? 1,
-            error: { code: -32603, message: err.message },
-          };
+          return { jsonrpc: "2.0", id: id ?? 1, error: { code: -32603, message: err.message } };
         }
       }
 
-      return {
-        jsonrpc: "2.0",
-        id: id ?? 1,
-        error: { code: -32601, message: `Method not found: ${method}` },
-      };
+      return { jsonrpc: "2.0", id: id ?? 1, error: { code: -32601, message: `Method not found: ${method}` } };
     };
 
     if (Array.isArray(body)) {
@@ -512,7 +966,6 @@ async function createServer() {
     }
   };
 
-  // Direct REST API "hello" endpoint
   const handleHelloRest = (req: express.Request, res: express.Response) => {
     const name = (req.query.name || req.body?.name) ? String(req.query.name || req.body?.name).trim() : '';
     const text = name ? `hello, ${name}!` : `hello`;
@@ -538,14 +991,37 @@ async function createServer() {
   apiRouter.get("/api/hello", handleHelloRest);
   apiRouter.post("/api/hello", handleHelloRest);
 
-  // 3D Scene API for the web editor
+  // Scene REST APIs
   apiRouter.get("/api/scene", (req, res) => {
-    res.json({ objects: sceneObjects });
+    res.json({
+      objects: sceneObjects,
+      groups: sceneGroups,
+      snapshots: savedSnapshots.map(s => ({ id: s.id, name: s.name, timestamp: s.timestamp, count: s.objects.length })),
+      canUndo: undoHistory.length > 0,
+    });
   });
 
   apiRouter.post("/api/scene/add", (req, res) => {
     try {
       const resMsg = executeToolCall("add_object", req.body);
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  apiRouter.post("/api/scene/batch", (req, res) => {
+    try {
+      const resMsg = executeToolCall("batch_add_objects", req.body);
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  apiRouter.post("/api/scene/attach", (req, res) => {
+    try {
+      const resMsg = executeToolCall("attach_object", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -564,7 +1040,7 @@ async function createServer() {
   apiRouter.post("/api/scene/delete", (req, res) => {
     try {
       const resMsg = executeToolCall("delete_object", req.body);
-      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects });
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -573,19 +1049,63 @@ async function createServer() {
   apiRouter.post("/api/scene/clear", (req, res) => {
     try {
       const resMsg = executeToolCall("clear_scene", req.body);
-      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects });
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
+  apiRouter.post("/api/scene/undo", (req, res) => {
+    try {
+      const resMsg = executeToolCall("undo", {});
+      res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  apiRouter.post("/api/scene/snapshot", (req, res) => {
+    try {
+      const action = req.body?.action || 'save';
+      if (action === 'save') {
+        const resMsg = executeToolCall("save_snapshot", { name: req.body?.name });
+        res.json({ success: true, message: resMsg.content[0].text, snapshots: savedSnapshots });
+      } else {
+        const resMsg = executeToolCall("restore_snapshot", { name: req.body?.name });
+        res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
+      }
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Render endpoint returning PNG image or JSON data
+  apiRouter.get("/api/scene/render", (req, res) => {
+    const angle = (req.query.angle as any) || 'isometric';
+    const render = renderSceneToPng(sceneObjects, { cameraAngle: angle });
+    if (req.query.format === 'raw') {
+      res.setHeader('Content-Type', 'image/png');
+      return res.send(render.buffer);
+    }
+    res.json(render);
+  });
+
+  apiRouter.post("/api/scene/webgl-screenshot", (req, res) => {
+    if (req.body?.dataUrl) {
+      latestWebGlScreenshot = req.body.dataUrl;
+    }
+    res.json({ success: true });
+  });
+
   apiRouter.get("/api/status", (req, res) => {
     res.json({
       status: "online",
-      serverName: "mcp-3d-editor-server",
-      version: "1.1.0",
+      serverName: "mcp-3d-scene-server",
+      version: "2.0.0",
       toolsCount: toolsList.length,
       objectsCount: sceneObjects.length,
+      groupsCount: sceneGroups.length,
+      snapshotsCount: savedSnapshots.length,
       activeSseConnections: sseTransports.size,
     });
   });
@@ -597,10 +1117,7 @@ async function createServer() {
   apiRouter.post("/api/test-hello", (req, res) => {
     const result = executeToolCall("hello", req.body);
     addLog('tool_call', { source: 'dashboard_test', args: req.body });
-    res.json({
-      result: result.content[0].text,
-      raw: result,
-    });
+    res.json({ result: result.content[0].text, raw: result });
   });
 
   // Mount router on BOTH '/mcp-server' and '/'
@@ -629,8 +1146,8 @@ async function createServer() {
   }
 
   app.listen(Number(PORT), '0.0.0.0', () => {
-    console.log(`> 3D MCP Server & Editor running on port ${PORT}`);
-    console.log(`> 3D Tools: add_object, modify_object, delete_object, list_objects, clear_scene, hello`);
+    console.log(`> 3D Scene MCP Server & Editor running on port ${PORT}`);
+    console.log(`> Features: render_scene, batch_add_objects, attach_object, groups, undo/snapshots, capsule/tube`);
   });
 }
 
