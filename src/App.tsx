@@ -331,50 +331,63 @@ export default function App() {
           </div>
         </section>
 
-        {/* Live Incoming Log Inspector */}
+        {/* Server Routing & Deployment Guide */}
         <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center justify-between mb-2">
             <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-indigo-400" />
-              <h3 className="text-sm font-semibold text-white">Live Activity & Incoming Calls</h3>
+              <Settings className="w-4 h-4 text-indigo-400" />
+              <h3 className="text-sm font-semibold text-white">Server Routing & Deployment Guide</h3>
             </div>
-            <button
-              onClick={fetchStatusAndLogs}
-              className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span>Refresh</span>
-            </button>
+            <span className="text-xs bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 px-2.5 py-0.5 rounded-full font-sans">
+              Apache • Nginx • cPanel
+            </span>
           </div>
+          <p className="text-xs text-slate-400 mb-4">
+            If you upload via FTP to <code className="text-indigo-300">/public_html/mcp-server/</code>, your web server must route endpoint requests to the handler:
+          </p>
 
-          <div className="bg-slate-950 border border-slate-800/80 rounded-xl overflow-hidden font-mono text-xs max-h-48 overflow-y-auto">
-            {logs.length === 0 ? (
-              <div className="p-6 text-center text-slate-500">
-                No activity yet. Connect Claude or Gemini, or click "Call hello" above.
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
+            {/* Apache / cPanel / Shared hosting */}
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-1.5 font-sans">
+                  <span className="font-semibold text-white">Apache / cPanel (.htaccess)</span>
+                  <span className="text-[11px] text-emerald-400">Included in dist/</span>
+                </div>
+                <p className="text-[11px] font-sans text-slate-400 mb-2">
+                  Already generated in <code className="text-indigo-300">public/.htaccess</code> and uploaded via FTP with <code className="text-indigo-300">index.php</code>:
+                </p>
+                <pre className="bg-slate-900 p-2.5 rounded text-[11px] text-slate-300 overflow-x-auto whitespace-pre">
+{`RewriteEngine On
+RewriteBase /mcp-server/
+RewriteRule ^(sse|messages|mcp|hello|api/.*)$ index.php [QSA,L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.html [L]`}
+                </pre>
               </div>
-            ) : (
-              <div className="divide-y divide-slate-900">
-                {logs.map((log) => (
-                  <div key={log.id} className="p-2.5 flex items-center justify-between gap-2 hover:bg-slate-900/40">
-                    <div className="flex items-center gap-2">
-                      <span className={`px-1.5 py-0.5 rounded text-[10px] uppercase font-bold ${
-                        log.type === 'tool_call' ? 'bg-indigo-500/10 text-indigo-400 border border-indigo-500/20' :
-                        log.type === 'connection' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
-                        'bg-slate-800 text-slate-300'
-                      }`}>
-                        {log.type}
-                      </span>
-                      <span className="text-slate-300">
-                        {log.type === 'tool_call' ? `hello tool called` : JSON.stringify(log.details)}
-                      </span>
-                    </div>
-                    <span className="text-slate-500 text-[10px]">
-                      {new Date(log.timestamp).toLocaleTimeString()}
-                    </span>
-                  </div>
-                ))}
+            </div>
+
+            {/* Nginx Reverse Proxy */}
+            <div className="bg-slate-950 p-4 rounded-xl border border-slate-800/80 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-1.5 font-sans">
+                  <span className="font-semibold text-white">Nginx Reverse Proxy</span>
+                  <span className="text-[11px] text-slate-400">For Node.js / VPS</span>
+                </div>
+                <p className="text-[11px] font-sans text-slate-400 mb-2">
+                  If running <code className="text-indigo-300">node server.ts</code> on port 3000, add to <code className="text-indigo-300">nginx.conf</code>:
+                </p>
+                <pre className="bg-slate-900 p-2.5 rounded text-[11px] text-slate-300 overflow-x-auto whitespace-pre">
+{`location /mcp-server/ {
+    proxy_pass http://127.0.0.1:3000/mcp-server/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection 'upgrade';
+    proxy_buffering off; # Crucial for SSE
+}`}
+                </pre>
               </div>
-            )}
+            </div>
           </div>
         </section>
       </main>

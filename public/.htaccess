@@ -1,0 +1,27 @@
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /mcp-server/
+
+  # Enable CORS headers for Claude, Gemini, and MCP clients
+  <IfModule mod_headers.c>
+    Header set Access-Control-Allow-Origin "*"
+    Header set Access-Control-Allow-Methods "GET, POST, OPTIONS, PUT, DELETE"
+    Header set Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-With, Accept"
+  </IfModule>
+
+  # Handle OPTIONS preflight requests
+  RewriteCond %{REQUEST_METHOD} OPTIONS
+  RewriteRule ^(.*)$ - [R=200,L]
+
+  # 1. OPTION A: If running Node.js server on port 3000 locally, uncomment the lines below:
+  # RewriteRule ^(sse|messages|mcp|hello|api/.*)$ http://127.0.0.1:3000/mcp-server/$1 [P,L]
+
+  # 2. OPTION B: If hosted on standard Apache/PHP hosting without a Node.js daemon,
+  # route MCP endpoints and API calls to index.php handler:
+  RewriteRule ^(sse|messages|mcp|hello|api/.*)$ index.php [QSA,L]
+
+  # 3. Frontend SPA fallback to index.html for static assets
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule ^ index.html [L]
+</IfModule>
