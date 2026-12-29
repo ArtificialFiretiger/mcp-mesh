@@ -758,7 +758,7 @@ $toolsList = [
     ],
     [
         "name" => "modify_object",
-        "description" => "Edit position, rotation (in degrees), scale, color, or wireframe of an existing 3D object by ID or name. " . $CONVENTIONS_DOC,
+        "description" => "Edit position, rotation (in degrees), scale, color, wireframe, roughness, metalness, or texture maps of an existing 3D object by ID or name. " . $CONVENTIONS_DOC,
         "inputSchema" => [
             "type" => "object",
             "properties" => [
@@ -768,7 +768,14 @@ $toolsList = [
                 "rotation" => ["type" => "array", "items" => ["type" => "number"], "description" => "New [rx, ry, rz] in DEGREES"],
                 "scale" => ["type" => "array", "items" => ["type" => "number"]],
                 "color" => ["type" => "string"],
-                "wireframe" => ["type" => "boolean"]
+                "wireframe" => ["type" => "boolean"],
+                "roughness" => ["type" => "number"],
+                "metalness" => ["type" => "number"],
+                "textureDataUrl" => ["type" => ["string", "null"]],
+                "bumpMapDataUrl" => ["type" => ["string", "null"]],
+                "textureName" => ["type" => ["string", "null"]],
+                "textureRepeat" => ["type" => "array", "items" => ["type" => "number"]],
+                "bumpScale" => ["type" => "number"]
             ],
             "required" => ["id"]
         ]
@@ -1078,9 +1085,12 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
             $scale = $o['scale'] ?? [1, 1, 1];
             $wire = !empty($o['wireframe']) ? 'true' : 'false';
 
+            $texInfo = !empty($o['textureDataUrl']) ? " | Texture: '" . ($o['textureName'] ?? 'Custom') . "'" : "";
+            $rough = isset($o['roughness']) ? $o['roughness'] : 0.35;
+            $metal = isset($o['metalness']) ? $o['metalness'] : 0.2;
             $lines[] = "- [{$o['id']}] '{$o['name']}' ({$o['type']})$grpName\n" .
                        "  Transform: Pos [" . implode(', ', $o['position']) . "] | Rot [" . implode(', ', $rot) . "] deg | Scale [" . implode(', ', $scale) . "]\n" .
-                       "  Color: {$o['color']} | Wireframe: $wire\n" .
+                       "  Color: {$o['color']} | Wireframe: $wire | Roughness: $rough | Metalness: $metal$texInfo\n" .
                        "  BoundingBox: Min [" . implode(', ', $bbox['min']) . "] | Max [" . implode(', ', $bbox['max']) . "] | Size [" . implode(', ', $bbox['size']) . "]\n" .
                        "  Attachment Points: Top [" . implode(', ', $bbox['attachmentPoints']['top']) . "] | Bottom [" . implode(', ', $bbox['attachmentPoints']['bottom']) . "] | Center [" . implode(', ', $bbox['attachmentPoints']['center']) . "]";
         }
@@ -1114,10 +1124,17 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
             'scale' => $scale,
             'color' => $color,
             'wireframe' => $wireframe,
-            'roughness' => 0.3,
-            'metalness' => 0.2,
+            'roughness' => isset($args['roughness']) ? max(0.0, min(1.0, floatval($args['roughness']))) : 0.3,
+            'metalness' => isset($args['metalness']) ? max(0.0, min(1.0, floatval($args['metalness']))) : 0.2,
             'groupId' => $groupId,
-            'points' => $args['points'] ?? null
+            'points' => $args['points'] ?? null,
+            'textureDataUrl' => isset($args['textureDataUrl']) ? strval($args['textureDataUrl']) : null,
+            'bumpMapDataUrl' => isset($args['bumpMapDataUrl']) ? strval($args['bumpMapDataUrl']) : null,
+            'textureName' => isset($args['textureName']) ? strval($args['textureName']) : null,
+            'textureRepeat' => (isset($args['textureRepeat']) && is_array($args['textureRepeat']) && count($args['textureRepeat']) >= 2)
+                ? [max(0.1, floatval($args['textureRepeat'][0])), max(0.1, floatval($args['textureRepeat'][1]))]
+                : null,
+            'bumpScale' => isset($args['bumpScale']) ? max(0.0, min(0.3, floatval($args['bumpScale']))) : null
         ];
         $objects[] = $newObj;
         saveSceneObjects($sceneFile, $objects);
@@ -1148,6 +1165,15 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
                 if (isset($args['color'])) $obj['color'] = strval($args['color']);
                 if (isset($args['wireframe'])) $obj['wireframe'] = (bool)$args['wireframe'];
                 if (isset($args['name'])) $obj['name'] = strval($args['name']);
+                if (isset($args['roughness'])) $obj['roughness'] = max(0.0, min(1.0, floatval($args['roughness'])));
+                if (isset($args['metalness'])) $obj['metalness'] = max(0.0, min(1.0, floatval($args['metalness'])));
+                if (array_key_exists('textureDataUrl', $args)) $obj['textureDataUrl'] = $args['textureDataUrl'] ? strval($args['textureDataUrl']) : null;
+                if (array_key_exists('bumpMapDataUrl', $args)) $obj['bumpMapDataUrl'] = $args['bumpMapDataUrl'] ? strval($args['bumpMapDataUrl']) : null;
+                if (array_key_exists('textureName', $args)) $obj['textureName'] = $args['textureName'] ? strval($args['textureName']) : null;
+                if (isset($args['textureRepeat']) && is_array($args['textureRepeat']) && count($args['textureRepeat']) >= 2) {
+                    $obj['textureRepeat'] = [max(0.1, floatval($args['textureRepeat'][0])), max(0.1, floatval($args['textureRepeat'][1]))];
+                }
+                if (isset($args['bumpScale'])) $obj['bumpScale'] = max(0.0, min(0.3, floatval($args['bumpScale'])));
                 $found = $obj;
                 break;
             }
@@ -1604,6 +1630,48 @@ if (preg_match('#/hello/?$#', $uri)) {
     $name = $_GET['name'] ?? ($rawInput['name'] ?? '');
     $text = $name !== '' ? "hello, " . htmlspecialchars($name) . "!" : "hello";
     echo json_encode(["message" => $text, "response" => $text]);
+    exit;
+}
+
+if (preg_match('#/api/scene/add/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $input = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($input)) $input = [];
+    try {
+        $res = executeToolCall('add_object', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+        echo json_encode(["success" => true, "message" => $res['content'][0]['text'] ?? 'Added', "objects" => getSceneObjects($sceneFile), "groups" => getSceneGroups($groupsFile)]);
+    } catch (Exception $e) {
+        http_response_code(400);
+        echo json_encode(["success" => false, "error" => $e->getMessage()]);
+    }
+    exit;
+}
+
+if (preg_match('#/api/scene/modify/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $input = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($input)) $input = [];
+    try {
+        $res = executeToolCall('modify_object', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+        echo json_encode(["success" => true, "message" => $res['content'][0]['text'] ?? 'Updated', "objects" => getSceneObjects($sceneFile)]);
+    } catch (Exception $e) {
+        http_response_code(400);
+        echo json_encode(["success" => false, "error" => $e->getMessage()]);
+    }
+    exit;
+}
+
+if (preg_match('#/api/scene/delete/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $input = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($input)) $input = [];
+    try {
+        $res = executeToolCall('delete_object', $input, $sceneFile, $groupsFile, $snapshotsFile, $undoFile);
+        echo json_encode(["success" => true, "message" => $res['content'][0]['text'] ?? 'Deleted', "objects" => getSceneObjects($sceneFile), "groups" => getSceneGroups($groupsFile)]);
+    } catch (Exception $e) {
+        http_response_code(400);
+        echo json_encode(["success" => false, "error" => $e->getMessage()]);
+    }
     exit;
 }
 

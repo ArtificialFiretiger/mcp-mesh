@@ -37,6 +37,11 @@ export interface Scene3DObject {
   metalness: number;
   groupId?: string;                   // Optional parent group ID
   points?: [number, number, number][]; // For curved_tube: list of 3D control points
+  textureDataUrl?: string | null;     // Base64 data URL for albedo/diffuse texture
+  bumpMapDataUrl?: string | null;     // Base64 data URL for linear grayscale bump map
+  textureName?: string | null;        // Friendly label for the active texture
+  textureRepeat?: [number, number];   // UV tiling [repeatX, repeatY]
+  bumpScale?: number;                 // Bump map depth scale (0 to 0.3)
 }
 
 export interface SceneGroup {

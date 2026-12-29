@@ -6,6 +6,7 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { Scene3DObject, PrimitiveType } from '../types.ts';
 
 interface ThreeCanvasProps {
@@ -70,6 +71,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const meshesMapRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const boxHelperRef = useRef<THREE.BoxHelper | null>(null);
+  const textureLoaderRef = useRef<THREE.TextureLoader | null>(null);
+  const maxAnisotropyRef = useRef<number>(1);
 
   // Setup Three.js Scene, Camera, Lights, Grid
   useEffect(() => {
@@ -80,8 +83,8 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     const height = container.clientHeight || 500;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x020617); // Slate-950
-    scene.fog = new THREE.FogExp2(0x020617, 0.035);
+    scene.background = new THREE.Color(0x2966ad);
+    scene.fog = new THREE.FogExp2(0x2966ad, 0.035);
     sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
@@ -102,6 +105,14 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
     renderer.toneMappingExposure = 1.15;
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
+    maxAnisotropyRef.current = renderer.capabilities.getMaxAnisotropy();
+    textureLoaderRef.current = new THREE.TextureLoader();
+
+    // Procedural studio environment reflections for metallic/PBR textures
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const envTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envTarget.texture;
+    pmremGenerator.dispose();
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -212,6 +223,15 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       cancelAnimationFrame(animId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('click', handleClick);
+      meshesMapRef.current.forEach((mesh) => {
+        mesh.geometry.dispose();
+        const mat = mesh.material as THREE.MeshStandardMaterial;
+        if (mat.map) mat.map.dispose();
+        if (mat.bumpMap) mat.bumpMap.dispose();
+        mat.dispose();
+      });
+      meshesMapRef.current.clear();
+      envTarget.dispose();
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement && container.contains(renderer.domElement)) {
@@ -236,11 +256,26 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         if (Array.isArray(mesh.material)) {
           mesh.material.forEach(m => m.dispose());
         } else {
-          mesh.material.dispose();
+          const mat = mesh.material as THREE.MeshStandardMaterial;
+          if (mat.map) mat.map.dispose();
+          if (mat.bumpMap) mat.bumpMap.dispose();
+          mat.dispose();
         }
         currentMap.delete(id);
       }
     }
+
+    const loader = textureLoaderRef.current || new THREE.TextureLoader();
+    const maxAniso = maxAnisotropyRef.current;
+
+    const configureTexture = (tex: THREE.Texture, isColor: boolean, repeat: [number, number]) => {
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(repeat[0], repeat[1]);
+      tex.anisotropy = maxAniso;
+      tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      tex.needsUpdate = true;
+    };
 
     // Add or update objects
     objects.forEach(obj => {
@@ -254,14 +289,17 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
           if (Array.isArray(mesh.material)) {
             mesh.material.forEach(m => m.dispose());
           } else {
-            mesh.material.dispose();
+            const oldMat = mesh.material as THREE.MeshStandardMaterial;
+            if (oldMat.map) oldMat.map.dispose();
+            if (oldMat.bumpMap) oldMat.bumpMap.dispose();
+            oldMat.dispose();
           }
           currentMap.delete(obj.id);
         }
 
         const geometry = createGeometryForType(obj);
         const material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(obj.color),
+          color: new THREE.Color(obj.textureDataUrl ? '#ffffff' : obj.color),
           roughness: obj.roughness ?? 0.35,
           metalness: obj.metalness ?? 0.2,
           wireframe: obj.wireframe,
@@ -270,7 +308,13 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
         mesh = new THREE.Mesh(geometry, material);
         mesh.castShadow = true;
         mesh.receiveShadow = true;
-        mesh.userData = { id: obj.id, type: obj.type, pointsKey };
+        mesh.userData = {
+          id: obj.id,
+          type: obj.type,
+          pointsKey,
+          textureDataUrl: null,
+          bumpMapDataUrl: null,
+        };
         scene.add(mesh);
         currentMap.set(obj.id, mesh);
       }
@@ -285,8 +329,59 @@ export const ThreeCanvas: React.FC<ThreeCanvasProps> = ({
       mesh.scale.set(obj.scale[0], obj.scale[1], obj.scale[2]);
 
       const mat = mesh.material as THREE.MeshStandardMaterial;
-      if (mat.color.getHexString() !== new THREE.Color(obj.color).getHexString()) {
-        mat.color.set(obj.color);
+      const repeat: [number, number] = (Array.isArray(obj.textureRepeat) && obj.textureRepeat.length === 2)
+        ? [Math.max(0.1, Number(obj.textureRepeat[0]) || 1), Math.max(0.1, Number(obj.textureRepeat[1]) || 1)]
+        : [1, 1];
+
+      // Sync diffuse/color texture map
+      const desiredColorUrl = obj.textureDataUrl || null;
+      if (mesh.userData.textureDataUrl !== desiredColorUrl) {
+        if (mat.map) {
+          mat.map.dispose();
+          mat.map = null;
+        }
+        mesh.userData.textureDataUrl = desiredColorUrl;
+        if (desiredColorUrl) {
+          const tex = loader.load(desiredColorUrl, () => {
+            tex.needsUpdate = true;
+          });
+          configureTexture(tex, true, repeat);
+          mat.map = tex;
+        }
+        mat.needsUpdate = true;
+      } else if (mat.map) {
+        if (mat.map.repeat.x !== repeat[0] || mat.map.repeat.y !== repeat[1]) {
+          mat.map.repeat.set(repeat[0], repeat[1]);
+        }
+      }
+
+      // Sync bump map
+      const desiredBumpUrl = obj.bumpMapDataUrl || null;
+      if (mesh.userData.bumpMapDataUrl !== desiredBumpUrl) {
+        if (mat.bumpMap) {
+          mat.bumpMap.dispose();
+          mat.bumpMap = null;
+        }
+        mesh.userData.bumpMapDataUrl = desiredBumpUrl;
+        if (desiredBumpUrl) {
+          const bumpTex = loader.load(desiredBumpUrl, () => {
+            bumpTex.needsUpdate = true;
+          });
+          configureTexture(bumpTex, false, repeat);
+          mat.bumpMap = bumpTex;
+        }
+        mat.needsUpdate = true;
+      } else if (mat.bumpMap) {
+        if (mat.bumpMap.repeat.x !== repeat[0] || mat.bumpMap.repeat.y !== repeat[1]) {
+          mat.bumpMap.repeat.set(repeat[0], repeat[1]);
+        }
+      }
+      mat.bumpScale = desiredBumpUrl ? (obj.bumpScale ?? 0.04) : 0;
+
+      // Use white base color when diffuse texture is active so textures render accurately
+      const targetColorHex = desiredColorUrl ? '#ffffff' : obj.color;
+      if (mat.color.getHexString() !== new THREE.Color(targetColorHex).getHexString()) {
+        mat.color.set(targetColorHex);
       }
       if (mat.wireframe !== obj.wireframe) {
         mat.wireframe = obj.wireframe;

@@ -275,7 +275,7 @@ async function createServer() {
     },
     {
       name: "modify_object",
-      description: `Edit position, rotation (in degrees), scale, color, or wireframe of an existing 3D object by ID or name. ${CONVENTIONS_DOC}`,
+      description: `Edit position, rotation (in degrees), scale, color, wireframe, roughness, metalness, or texture maps of an existing 3D object by ID or name. ${CONVENTIONS_DOC}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -286,6 +286,13 @@ async function createServer() {
           scale: { type: "array", items: { type: "number" }, description: "New [sx, sy, sz] scale" },
           color: { type: "string", description: "New hex color" },
           wireframe: { type: "boolean", description: "Toggle wireframe" },
+          roughness: { type: "number", description: "PBR roughness (0 to 1)" },
+          metalness: { type: "number", description: "PBR metalness (0 to 1)" },
+          textureDataUrl: { type: ["string", "null"], description: "Base64 image data URL for diffuse texture (null to clear)" },
+          bumpMapDataUrl: { type: ["string", "null"], description: "Base64 grayscale data URL for bump map (null to clear)" },
+          textureName: { type: ["string", "null"], description: "Friendly label for the texture" },
+          textureRepeat: { type: "array", items: { type: "number" }, description: "[repeatX, repeatY] UV tiling" },
+          bumpScale: { type: "number", description: "Bump map depth strength (0 to 0.3)" },
         },
         required: ["id"],
       },
@@ -812,7 +819,7 @@ async function createServer() {
         return [
           `- [${o.id}] '${o.name}' (${o.type})${grp ? ` in Group '${grp.name}'` : ''}`,
           `  Transform: Pos [${o.position.join(', ')}] | Rot [${o.rotation.join(', ')}] deg | Scale [${o.scale.join(', ')}]`,
-          `  Color: ${o.color} | Wireframe: ${o.wireframe}`,
+          `  Color: ${o.color} | Wireframe: ${o.wireframe} | Roughness: ${o.roughness ?? 0.35} | Metalness: ${o.metalness ?? 0.2}${o.textureDataUrl ? ` | Texture: '${o.textureName || 'Custom'}'` : ''}`,
           `  BoundingBox: Min [${bbox.min.join(', ')}] | Max [${bbox.max.join(', ')}] | Size [${bbox.size.join(', ')}]`,
           `  Attachment Points: Top [${bbox.attachmentPoints.top.join(', ')}] | Bottom [${bbox.attachmentPoints.bottom.join(', ')}] | Center [${bbox.attachmentPoints.center.join(', ')}]`,
         ].join('\n');
@@ -854,10 +861,17 @@ async function createServer() {
         scale: scale as any,
         color,
         wireframe: Boolean(args?.wireframe),
-        roughness: 0.3,
-        metalness: 0.2,
+        roughness: typeof args?.roughness === 'number' ? Math.max(0, Math.min(1, args.roughness)) : 0.3,
+        metalness: typeof args?.metalness === 'number' ? Math.max(0, Math.min(1, args.metalness)) : 0.2,
         groupId,
         points: args?.points,
+        textureDataUrl: typeof args?.textureDataUrl === 'string' ? args.textureDataUrl : undefined,
+        bumpMapDataUrl: typeof args?.bumpMapDataUrl === 'string' ? args.bumpMapDataUrl : undefined,
+        textureName: typeof args?.textureName === 'string' ? args.textureName : undefined,
+        textureRepeat: Array.isArray(args?.textureRepeat) && args.textureRepeat.length === 2
+          ? [Number(args.textureRepeat[0]) || 1, Number(args.textureRepeat[1]) || 1]
+          : undefined,
+        bumpScale: typeof args?.bumpScale === 'number' ? args.bumpScale : undefined,
       };
 
       sceneObjects.push(newObj);
@@ -882,6 +896,15 @@ async function createServer() {
       if (args?.color) obj.color = String(args.color);
       if (typeof args?.wireframe === 'boolean') obj.wireframe = args.wireframe;
       if (args?.name) obj.name = String(args.name);
+      if (typeof args?.roughness === 'number') obj.roughness = Math.max(0, Math.min(1, args.roughness));
+      if (typeof args?.metalness === 'number') obj.metalness = Math.max(0, Math.min(1, args.metalness));
+      if ('textureDataUrl' in (args || {})) obj.textureDataUrl = args.textureDataUrl ? String(args.textureDataUrl) : null;
+      if ('bumpMapDataUrl' in (args || {})) obj.bumpMapDataUrl = args.bumpMapDataUrl ? String(args.bumpMapDataUrl) : null;
+      if ('textureName' in (args || {})) obj.textureName = args.textureName ? String(args.textureName) : null;
+      if (Array.isArray(args?.textureRepeat) && args.textureRepeat.length === 2) {
+        obj.textureRepeat = [Math.max(0.1, Number(args.textureRepeat[0]) || 1), Math.max(0.1, Number(args.textureRepeat[1]) || 1)];
+      }
+      if (typeof args?.bumpScale === 'number') obj.bumpScale = Math.max(0, Math.min(0.3, args.bumpScale));
 
       const bbox = computeBoundingBox(obj);
       return {

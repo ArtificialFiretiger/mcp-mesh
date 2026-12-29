@@ -43,6 +43,7 @@ import {
   ListPlus
 } from 'lucide-react';
 import { ThreeCanvas } from './components/ThreeCanvas.tsx';
+import { TextureCreatorModal, TextureApplyPayload } from './components/TextureCreatorModal.tsx';
 import {
   Scene3DObject,
   SceneGroup,
@@ -98,6 +99,7 @@ export default function App() {
   const [attachOffset, setAttachOffset] = useState<[number, number, number]>([0, 0, 0]);
 
   const [showBatchModal, setShowBatchModal] = useState(false);
+  const [showTextureModal, setShowTextureModal] = useState(false);
   const [showImportExportModal, setShowImportExportModal] = useState(false);
   const [importContent, setImportContent] = useState('');
   const [importFormat, setImportFormat] = useState<'auto' | 'obj' | 'gltf'>('auto');
@@ -232,6 +234,24 @@ export default function App() {
       });
     } catch (err) {
       console.error('Failed to update object', err);
+    }
+  };
+
+  // Apply texture to all objects (sequential to avoid file-write races on PHP hosting)
+  const handleApplyTextureToAll = async (payload: TextureApplyPayload) => {
+    const targets = [...objects];
+    setObjects(prev => prev.map(o => ({ ...o, ...payload })));
+    try {
+      for (const o of targets) {
+        await fetch(`${currentPathPrefix}/api/scene/modify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: o.id, ...payload }),
+        });
+      }
+      fetchSceneAndStatus();
+    } catch (err) {
+      console.error('Failed to apply texture to all objects', err);
     }
   };
 
@@ -670,6 +690,14 @@ export default function App() {
           {/* Quick Action Buttons & Tabs */}
           <div className="flex items-center gap-2">
             <button
+              onClick={() => setShowTextureModal(true)}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-all"
+            >
+              <Palette className="w-3.5 h-3.5 text-amber-400" />
+              <span>Textures</span>
+            </button>
+
+            <button
               onClick={() => {
                 setImportStatus(null);
                 setShowImportExportModal(true);
@@ -1015,6 +1043,100 @@ export default function App() {
                           />
                         ))}
                       </div>
+                    </div>
+
+                    {/* Texture & PBR Surface */}
+                    <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-300 text-[11px] font-semibold flex items-center gap-1.5">
+                          <Palette className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Texture &amp; PBR</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {selectedObject.textureDataUrl && (
+                            <button
+                              onClick={() => handleUpdateSelected({
+                                textureDataUrl: null,
+                                bumpMapDataUrl: null,
+                                textureName: null,
+                                textureRepeat: [1, 1],
+                                bumpScale: 0,
+                              })}
+                              className="px-2 py-0.5 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-[10px]"
+                            >
+                              Clear
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setShowTextureModal(true)}
+                            className="px-2.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-medium"
+                          >
+                            {selectedObject.textureDataUrl ? 'Change' : 'Create / Upload'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {selectedObject.textureDataUrl && (
+                        <div className="flex items-center gap-2.5 bg-slate-900/70 p-2 rounded-lg border border-slate-800">
+                          <img
+                            src={selectedObject.textureDataUrl}
+                            alt={selectedObject.textureName || 'Applied texture'}
+                            className="w-10 h-10 rounded object-cover border border-slate-700 shrink-0"
+                          />
+                          <div className="min-w-0 flex-1 text-[10px]">
+                            <div className="text-white truncate font-medium">
+                              {selectedObject.textureName || 'Custom Texture'}
+                            </div>
+                            <div className="text-slate-400">
+                              Tile: {(selectedObject.textureRepeat?.[0] ?? 1)}×{(selectedObject.textureRepeat?.[1] ?? 1)}
+                              {selectedObject.bumpMapDataUrl ? ' • Bump' : ''}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-2 text-[10px]">
+                        <div>
+                          <div className="flex justify-between text-slate-400 mb-0.5">
+                            <span>Roughness</span>
+                            <span className="text-white">{(selectedObject.roughness ?? 0.35).toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={selectedObject.roughness ?? 0.35}
+                            onChange={(e) => handleUpdateSelected({ roughness: parseFloat(e.target.value) })}
+                            className="w-full accent-amber-500"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between text-slate-400 mb-0.5">
+                            <span>Metalness</span>
+                            <span className="text-white">{(selectedObject.metalness ?? 0.2).toFixed(2)}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={selectedObject.metalness ?? 0.2}
+                            onChange={(e) => handleUpdateSelected({ metalness: parseFloat(e.target.value) })}
+                            className="w-full accent-emerald-500"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-[10px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(selectedObject.wireframe)}
+                          onChange={(e) => handleUpdateSelected({ wireframe: e.target.checked })}
+                          className="rounded border-slate-700 bg-slate-900"
+                        />
+                        <span>Wireframe mode</span>
+                      </label>
                     </div>
 
                     {/* Actions */}
@@ -1757,9 +1879,19 @@ export default function App() {
         </div>
       )}
 
+      {/* Texture Creator Modal */}
+      <TextureCreatorModal
+        isOpen={showTextureModal}
+        onClose={() => setShowTextureModal(false)}
+        selectedObject={selectedObject}
+        totalObjects={objects.length}
+        onApplyToSelected={(payload) => handleUpdateSelected(payload)}
+        onApplyToAll={handleApplyTextureToAll}
+      />
+
       {/* Footer */}
       <footer className="border-t border-slate-900 py-3 px-6 text-center text-xs text-slate-500">
-        3D Scene Studio • 20 MCP Tools • OBJ &amp; glTF Support • Subdirectory: /mcp-server
+        3D Scene Studio • 20 MCP Tools • Texture Creator • OBJ &amp; glTF Support • Subdirectory: /mcp-server
       </footer>
     </div>
   );
