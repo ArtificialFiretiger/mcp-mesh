@@ -8,6 +8,11 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import crypto from 'crypto';
+import dns from 'dns';
+import http from 'http';
+import https from 'https';
+import net from 'net';
 import {
   Scene3DObject,
   SceneGroup,
@@ -71,6 +76,23 @@ let sceneGroups: SceneGroup[] = [];
 let savedSnapshots: SceneSnapshot[] = [];
 let undoHistory: { objects: Scene3DObject[]; groups: SceneGroup[] }[] = [];
 
+interface UploadedTexture {
+  id: string;
+  name: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  dataUrl: string;
+  sizeBytes: number;
+  source: 'upload' | 'url';
+  createdAt: string;
+}
+
+const MAX_TEXTURE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_STORED_TEXTURES = 50;
+const REMOTE_FETCH_TIMEOUT_MS = 8000;
+const MAX_REDIRECTS = 3;
+
+let uploadedTextures: UploadedTexture[] = [];
+
 // Cache for high-res WebGL screenshot if browser sends one
 let latestWebGlScreenshot: string | null = null;
 
@@ -80,6 +102,373 @@ function pushUndoState() {
     groups: JSON.parse(JSON.stringify(sceneGroups)),
   });
   if (undoHistory.length > 30) undoHistory.shift();
+}
+
+function sanitizeTextureName(raw: unknown, fallback = 'Imported Texture'): string {
+  const s = String(raw ?? '')
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return s || fallback;
+}
+
+function sniffImageMime(buf: Buffer): 'image/png' | 'image/jpeg' | 'image/webp' | null {
+  if (!buf || buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buf.slice(0, 4).toString('ascii') === 'RIFF' &&
+    buf.slice(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(n => Number(n));
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isBlockedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (net.isIPv4(ip)) return isBlockedIpv4(ip);
+  if (!net.isIPv6(ip)) return true;
+
+  if (ip === '::' || ip === '::1' || ip === '0:0:0:0:0:0:0:0' || ip === '0:0:0:0:0:0:0:1') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // fc00::/7 ULA
+  if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) return true; // fe80::/10
+  if (ip.startsWith('ff')) return true; // multicast
+  if (ip.startsWith('2001:db8:')) return true; // documentation
+
+  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+  const v4MappedMatch = ip.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4MappedMatch) return isBlockedIpv4(v4MappedMatch[1]);
+  if (ip.startsWith('::ffff:')) return true;
+
+  return false;
+}
+
+async function resolveAndValidateHost(hostname: string): Promise<{ address: string; family: number }> {
+  const cleaned = hostname.replace(/^\[|\]$/g, '').trim();
+  if (!cleaned) throw new Error('Invalid image URL hostname');
+
+  if (net.isIP(cleaned)) {
+    if (isBlockedIp(cleaned)) {
+      throw new Error('Blocked image URL: private, loopback, or reserved addresses are not allowed');
+    }
+    return { address: cleaned, family: net.isIP(cleaned) };
+  }
+
+  const results = await dns.promises.lookup(cleaned, { all: true, verbatim: true });
+  if (!results || results.length === 0) {
+    throw new Error(`Could not resolve image host: ${cleaned}`);
+  }
+  for (const r of results) {
+    if (isBlockedIp(r.address)) {
+      throw new Error('Blocked image URL: hostname resolves to a private, loopback, or reserved address');
+    }
+  }
+  return { address: results[0].address, family: results[0].family };
+}
+
+function fetchSafeRemoteImage(rawUrl: string, redirectDepth = 0): Promise<{ buffer: Buffer; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' }> {
+  return new Promise((resolve, reject) => {
+    if (redirectDepth > MAX_REDIRECTS) {
+      return reject(new Error('Too many redirects while fetching image URL'));
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return reject(new Error('Invalid image URL'));
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return reject(new Error('Only http:// and https:// image URLs are allowed'));
+    }
+    if (parsed.username || parsed.password) {
+      return reject(new Error('Image URLs with embedded credentials are not allowed'));
+    }
+
+    resolveAndValidateHost(parsed.hostname)
+      .then((resolved) => {
+        const client = parsed.protocol === 'https:' ? https : http;
+        const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+        const port = parsed.port ? Number(parsed.port) : defaultPort;
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+          return reject(new Error('Invalid URL port'));
+        }
+
+        const req = client.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port,
+            path: parsed.pathname + parsed.search,
+            method: 'GET',
+            headers: {
+              Accept: 'image/png,image/jpeg,image/webp,*/*;q=0.1',
+              'User-Agent': 'MCP-3D-Scene-Studio/2.0',
+            },
+            servername: net.isIP(parsed.hostname) ? undefined : parsed.hostname,
+            // Pin lookup to the validated IP to prevent DNS rebinding
+            lookup: (_hostname, _opts, cb) => {
+              cb(null, resolved.address, resolved.family);
+            },
+            timeout: REMOTE_FETCH_TIMEOUT_MS,
+          },
+          (res) => {
+            const status = res.statusCode || 0;
+            if (status >= 300 && status < 400 && res.headers.location) {
+              res.resume();
+              let nextUrl: string;
+              try {
+                nextUrl = new URL(res.headers.location, parsed).toString();
+              } catch {
+                return reject(new Error('Invalid redirect URL'));
+              }
+              fetchSafeRemoteImage(nextUrl, redirectDepth + 1).then(resolve, reject);
+              return;
+            }
+
+            if (status < 200 || status >= 300) {
+              res.resume();
+              return reject(new Error(`Failed to fetch image URL (HTTP ${status})`));
+            }
+
+            const declaredType = String(res.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+            if (declaredType && !['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(declaredType)) {
+              res.resume();
+              return reject(new Error(`Unsupported remote content type '${declaredType}'. Only PNG, JPEG, and WebP images are allowed.`));
+            }
+
+            const contentLen = Number(res.headers['content-length'] || 0);
+            if (contentLen > MAX_TEXTURE_BYTES) {
+              res.resume();
+              return reject(new Error(`Image exceeds maximum allowed size of ${MAX_TEXTURE_BYTES / (1024 * 1024)} MB`));
+            }
+
+            const chunks: Buffer[] = [];
+            let total = 0;
+            res.on('data', (chunk: Buffer) => {
+              total += chunk.length;
+              if (total > MAX_TEXTURE_BYTES) {
+                req.destroy(new Error(`Image exceeds maximum allowed size of ${MAX_TEXTURE_BYTES / (1024 * 1024)} MB`));
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.on('end', () => {
+              const buffer = Buffer.concat(chunks);
+              const sniffed = sniffImageMime(buffer);
+              if (!sniffed) {
+                return reject(new Error('Remote file is not a valid PNG, JPEG, or WebP image (file signature check failed)'));
+              }
+              resolve({ buffer, mimeType: sniffed });
+            });
+            res.on('error', reject);
+          }
+        );
+
+        req.on('timeout', () => {
+          req.destroy(new Error(`Image URL fetch timed out after ${REMOTE_FETCH_TIMEOUT_MS / 1000}s`));
+        });
+        req.on('error', reject);
+        req.end();
+      })
+      .catch(reject);
+  });
+}
+
+function formatTextureMeta(tex: UploadedTexture) {
+  return {
+    id: tex.id,
+    name: tex.name,
+    mimeType: tex.mimeType,
+    sizeBytes: tex.sizeBytes,
+    sizeKb: Number((tex.sizeBytes / 1024).toFixed(1)),
+    source: tex.source,
+    createdAt: tex.createdAt,
+    previewUrl: `/api/textures/${tex.id}`,
+  };
+}
+
+function storeTextureBuffer(buf: Buffer, name: string, source: 'upload' | 'url'): UploadedTexture {
+  if (!buf || buf.length === 0) {
+    throw new Error('Image data is empty');
+  }
+  if (buf.length > MAX_TEXTURE_BYTES) {
+    throw new Error(`Image exceeds maximum allowed size of ${MAX_TEXTURE_BYTES / (1024 * 1024)} MB`);
+  }
+  const mimeType = sniffImageMime(buf);
+  if (!mimeType) {
+    throw new Error('Unsupported or invalid image file. Only PNG, JPEG, and WebP images are allowed (SVG/HTML/scripts are rejected).');
+  }
+  const tex: UploadedTexture = {
+    id: `tex-${crypto.randomBytes(6).toString('hex')}`,
+    name: sanitizeTextureName(name),
+    mimeType,
+    dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+    sizeBytes: buf.length,
+    source,
+    createdAt: new Date().toISOString(),
+  };
+  uploadedTextures.push(tex);
+  if (uploadedTextures.length > MAX_STORED_TEXTURES) {
+    uploadedTextures.shift();
+  }
+  return tex;
+}
+
+function decodeBase64TextureInput(rawDataUrl?: unknown, rawBase64?: unknown, claimedMime?: unknown): Buffer {
+  let b64 = '';
+  let mimeFromPrefix = '';
+
+  if (typeof rawDataUrl === 'string' && rawDataUrl.trim()) {
+    const trimmed = rawDataUrl.trim();
+    const match = trimmed.match(/^data:([^;,\s]+);base64,(.+)$/is);
+    if (!match) {
+      throw new Error('Invalid data_url format. Expected data:image/(png|jpeg|webp);base64,...');
+    }
+    mimeFromPrefix = match[1].toLowerCase().trim();
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mimeFromPrefix)) {
+      throw new Error(`Unsupported MIME type '${mimeFromPrefix}'. Only image/png, image/jpeg, and image/webp are allowed.`);
+    }
+    b64 = match[2].replace(/\s+/g, '');
+  } else if (typeof rawBase64 === 'string' && rawBase64.trim()) {
+    const mimeCheck = typeof claimedMime === 'string' ? claimedMime.toLowerCase().trim() : '';
+    if (mimeCheck && !['image/png', 'image/jpeg', 'image/webp'].includes(mimeCheck)) {
+      throw new Error(`Unsupported MIME type '${mimeCheck}'. Only image/png, image/jpeg, and image/webp are allowed.`);
+    }
+    b64 = rawBase64.trim().replace(/\s+/g, '');
+  } else {
+    throw new Error('Provide one of: data_url, base64, or image_url');
+  }
+
+  // Reject oversized base64 before allocating full buffer
+  const approxBytes = Math.ceil((b64.length * 3) / 4);
+  if (approxBytes > MAX_TEXTURE_BYTES + 1024) {
+    throw new Error(`Image exceeds maximum allowed size of ${MAX_TEXTURE_BYTES / (1024 * 1024)} MB`);
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    throw new Error('Invalid base64 image payload');
+  }
+  return Buffer.from(b64, 'base64');
+}
+
+function parseMultipartSingleFile(rawBody: Buffer, contentTypeHeader: string): { fileBuffer: Buffer; filename?: string; fields: Record<string, string> } {
+  const bMatch = contentTypeHeader.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!bMatch) throw new Error('Missing multipart boundary');
+  const boundary = Buffer.from(`--${bMatch[1] || bMatch[2]}`);
+  const parts: Buffer[] = [];
+  let start = rawBody.indexOf(boundary);
+  while (start !== -1) {
+    const next = rawBody.indexOf(boundary, start + boundary.length);
+    if (next === -1) break;
+    const part = rawBody.slice(start + boundary.length, next);
+    parts.push(part);
+    start = next;
+  }
+
+  let fileBuffer: Buffer | null = null;
+  let filename: string | undefined;
+  const fields: Record<string, string> = {};
+
+  for (const part of parts) {
+    const headerEnd = part.indexOf(Buffer.from('\r\n\r\n'));
+    if (headerEnd === -1) continue;
+    const headerText = part.slice(0, headerEnd).toString('utf8');
+    let body = part.slice(headerEnd + 4);
+    if (body.length >= 2 && body[body.length - 2] === 13 && body[body.length - 1] === 10) {
+      body = body.slice(0, body.length - 2);
+    }
+    const nameMatch = headerText.match(/name="([^"]+)"/i);
+    if (!nameMatch) continue;
+    const fieldName = nameMatch[1];
+    const fnMatch = headerText.match(/filename="([^"]*)"/i);
+    if (fnMatch) {
+      if (!fileBuffer && body.length > 0) {
+        fileBuffer = body;
+        filename = path.basename(fnMatch[1] || 'upload.png');
+      }
+    } else {
+      fields[fieldName] = body.toString('utf8').trim();
+    }
+  }
+
+  if (!fileBuffer) throw new Error('No file found in multipart/form-data upload');
+  return { fileBuffer, filename, fields };
+}
+
+function applyTextureToObject(
+  tex: UploadedTexture,
+  targetRef: string,
+  options?: { texture_repeat?: any; bump_scale?: any; roughness?: any; metalness?: any }
+): Scene3DObject {
+  const needle = targetRef.trim().toLowerCase();
+  const target = sceneObjects.find(
+    o => o.id.toLowerCase() === needle || o.name.trim().toLowerCase() === needle
+  );
+  if (!target) {
+    throw new Error(`Object not found for apply_to/object_id: ${targetRef}`);
+  }
+  pushUndoState();
+  target.textureDataUrl = tex.dataUrl;
+  target.textureName = tex.name;
+  if (Array.isArray(options?.texture_repeat) && options.texture_repeat.length === 2) {
+    const u = Math.min(100, Math.max(0.01, Number(options.texture_repeat[0]) || 1));
+    const v = Math.min(100, Math.max(0.01, Number(options.texture_repeat[1]) || 1));
+    target.textureRepeat = [u, v];
+  } else if (!target.textureRepeat) {
+    target.textureRepeat = [1, 1];
+  }
+  if (options?.bump_scale !== undefined && options?.bump_scale !== null && options?.bump_scale !== '') {
+    target.bumpScale = Math.min(1, Math.max(0, Number(options.bump_scale) || 0));
+  }
+  if (options?.roughness !== undefined && options?.roughness !== null && options?.roughness !== '') {
+    target.roughness = Math.min(1, Math.max(0, Number(options.roughness)));
+  }
+  if (options?.metalness !== undefined && options?.metalness !== null && options?.metalness !== '') {
+    target.metalness = Math.min(1, Math.max(0, Number(options.metalness)));
+  }
+  return target;
+}
+
+function findStoredTexture(idOrName: string): UploadedTexture | undefined {
+  const needle = idOrName.trim().toLowerCase();
+  if (!needle) return undefined;
+  return (
+    uploadedTextures.find(t => t.id.toLowerCase() === needle) ||
+    [...uploadedTextures].reverse().find(t => t.name.trim().toLowerCase() === needle)
+  );
 }
 
 interface LogEntry {
@@ -454,6 +843,121 @@ async function createServer() {
       },
     },
     {
+      name: "import_texture",
+      description: `Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts a base64 data URL (data_url), raw base64 string (base64), or a public http/https image URL (image_url). SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.`,
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            description: "Human-readable texture name (e.g. 'Brick Wall', 'Wood Grain')",
+          },
+          data_url: {
+            type: "string",
+            description: "Data URL string (data:image/png;base64,... or image/jpeg or image/webp)",
+          },
+          base64: {
+            type: "string",
+            description: "Raw base64-encoded PNG, JPEG, or WebP image bytes (alternative to data_url)",
+          },
+          mime_type: {
+            type: "string",
+            enum: ["image/png", "image/jpeg", "image/webp"],
+            description: "Optional MIME type hint when using 'base64' (verified against file signature bytes)",
+          },
+          image_url: {
+            type: "string",
+            description: "Public http:// or https:// URL pointing to a PNG, JPEG, or WebP image (alternative to data_url/base64)",
+          },
+          apply_to: {
+            type: "string",
+            description: "Optional object ID or exact object name to immediately apply the imported texture to",
+          },
+          texture_repeat: {
+            type: "array",
+            items: { type: "number" },
+            description: "Optional UV tiling repeat [u, v] when applying to an object (default: [1, 1])",
+          },
+          bump_scale: {
+            type: "number",
+            description: "Optional bump map strength (0 to 1)",
+          },
+          roughness: {
+            type: "number",
+            description: "Optional PBR roughness (0 to 1)",
+          },
+          metalness: {
+            type: "number",
+            description: "Optional PBR metalness (0 to 1)",
+          },
+        },
+      },
+    },
+    {
+      name: "list_textures",
+      description: "List all uploaded and imported textures stored in the server texture library (metadata only: ID, name, MIME type, size, source, preview URL).",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    {
+      name: "apply_texture",
+      description: "Apply a previously imported texture from the server library to a 3D scene object by texture ID/name and object ID/name.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          texture_id: {
+            type: "string",
+            description: "ID (e.g. 'tex-...') or exact name of the stored texture",
+          },
+          texture_name: {
+            type: "string",
+            description: "Alternative to texture_id: exact name of the stored texture",
+          },
+          object_id: {
+            type: "string",
+            description: "ID or exact name of the target 3D object",
+          },
+          texture_repeat: {
+            type: "array",
+            items: { type: "number" },
+            description: "Optional UV tiling repeat [u, v]",
+          },
+          bump_scale: {
+            type: "number",
+            description: "Optional bump strength (0 to 1)",
+          },
+          roughness: {
+            type: "number",
+            description: "Optional PBR roughness (0 to 1)",
+          },
+          metalness: {
+            type: "number",
+            description: "Optional PBR metalness (0 to 1)",
+          },
+        },
+        required: ["object_id"],
+      },
+    },
+    {
+      name: "delete_texture",
+      description: "Delete a texture from the server texture library by ID or exact name.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          texture_id: {
+            type: "string",
+            description: "ID (e.g. 'tex-...') or exact name of the stored texture",
+          },
+          texture_name: {
+            type: "string",
+            description: "Alternative to texture_id: exact name of the stored texture",
+          },
+        },
+      },
+    },
+    {
       name: "hello",
       description: `Returns a friendly hello response.`,
       inputSchema: {
@@ -470,8 +974,8 @@ async function createServer() {
     return { tools: toolsList };
   });
 
-  // Central Tool Executor
-  const executeToolCall = (name: string, args: any) => {
+  // Central Tool Executor (async to support safe remote image fetching)
+  const executeToolCall = async (name: string, args: any) => {
     if (name === "hello" || name === "say_hello") {
       const rawName = args?.name ? String(args.name).trim() : '';
       const text = rawName ? `hello, ${rawName}!` : `hello`;
@@ -1016,6 +1520,109 @@ async function createServer() {
       };
     }
 
+    if (name === "import_texture") {
+      const hasDataUrl = typeof args?.data_url === 'string' && args.data_url.trim().length > 0;
+      const hasBase64 = typeof args?.base64 === 'string' && args.base64.trim().length > 0;
+      const hasUrl = typeof args?.image_url === 'string' && args.image_url.trim().length > 0;
+
+      let tex: UploadedTexture;
+      if (hasDataUrl || hasBase64) {
+        const buf = decodeBase64TextureInput(args?.data_url, args?.base64, args?.mime_type);
+        tex = storeTextureBuffer(buf, String(args?.name || 'Uploaded Texture'), 'upload');
+      } else if (hasUrl) {
+        const fetched = await fetchSafeRemoteImage(args.image_url.trim());
+        let fallbackName = 'Imported Texture';
+        try {
+          const urlPath = new URL(args.image_url.trim()).pathname;
+          const base = path.basename(urlPath);
+          if (base && base !== '/') fallbackName = base.replace(/\.[^.]+$/, '');
+        } catch { /* ignore */ }
+        tex = storeTextureBuffer(fetched.buffer, String(args?.name || fallbackName), 'url');
+      } else {
+        throw new Error("Missing image source. Provide one of 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
+      }
+
+      let appliedObj: Scene3DObject | null = null;
+      const applyRef = args?.apply_to ? String(args.apply_to).trim() : '';
+      if (applyRef) {
+        appliedObj = applyTextureToObject(tex, applyRef, {
+          texture_repeat: args?.texture_repeat,
+          bump_scale: args?.bump_scale,
+          roughness: args?.roughness,
+          metalness: args?.metalness,
+        });
+      }
+
+      const meta = formatTextureMeta(tex);
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            message: appliedObj
+              ? `Imported texture '${tex.name}' (${meta.id}) and applied to '${appliedObj.name}' (${appliedObj.id}).`
+              : `Imported texture '${tex.name}' (${meta.id}). Use apply_texture to assign it to a 3D object.`,
+            texture: meta,
+            appliedTo: appliedObj ? { id: appliedObj.id, name: appliedObj.name } : null,
+          }, null, 2),
+        }],
+      };
+    }
+
+    if (name === "list_textures") {
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            count: uploadedTextures.length,
+            textures: uploadedTextures.map(formatTextureMeta),
+          }, null, 2),
+        }],
+      };
+    }
+
+    if (name === "apply_texture") {
+      const texRef = String(args?.texture_id ?? args?.texture_name ?? args?.id ?? args?.name ?? '').trim();
+      if (!texRef) throw new Error("Missing 'texture_id' or 'texture_name'");
+      const tex = findStoredTexture(texRef);
+      if (!tex) throw new Error(`Texture not found: ${texRef}`);
+
+      const objRef = String(args?.object_id ?? args?.target_id ?? args?.target ?? '').trim();
+      if (!objRef) throw new Error("Missing 'object_id'");
+      const updated = applyTextureToObject(tex, objRef, {
+        texture_repeat: args?.texture_repeat,
+        bump_scale: args?.bump_scale,
+        roughness: args?.roughness,
+        metalness: args?.metalness,
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            success: true,
+            message: `Applied texture '${tex.name}' (${tex.id}) to '${updated.name}' (${updated.id}).`,
+            texture: formatTextureMeta(tex),
+            object: { id: updated.id, name: updated.name, textureRepeat: updated.textureRepeat },
+          }, null, 2),
+        }],
+      };
+    }
+
+    if (name === "delete_texture") {
+      const texRef = String(args?.texture_id ?? args?.texture_name ?? args?.id ?? args?.name ?? '').trim();
+      if (!texRef) throw new Error("Missing 'texture_id' or 'texture_name'");
+      const tex = findStoredTexture(texRef);
+      if (!tex) throw new Error(`Texture not found: ${texRef}`);
+      uploadedTextures = uploadedTextures.filter(t => t.id !== tex.id);
+      return {
+        content: [{
+          type: "text",
+          text: `Deleted texture '${tex.name}' (${tex.id}). Remaining textures: ${uploadedTextures.length}.`,
+        }],
+      };
+    }
+
     throw new Error(`Tool not found: ${name}`);
   };
 
@@ -1025,8 +1632,8 @@ async function createServer() {
     if (typeof args === 'string') {
       try { args = JSON.parse(args); } catch { args = {}; }
     }
-    addLog('tool_call', { name, args });
-    return executeToolCall(name, args);
+    addLog('tool_call', { name, args: name === 'import_texture' ? { ...args, data_url: args?.data_url ? '[omitted]' : undefined, base64: args?.base64 ? '[omitted]' : undefined } : args });
+    return await executeToolCall(name, args);
   });
 
   // SSE Transport
@@ -1082,7 +1689,7 @@ async function createServer() {
     const body = req.body;
     addLog('request', { transport: 'json_rpc', path: req.originalUrl, body });
 
-    const processSingleRpc = (rpcReq: any) => {
+    const processSingleRpc = async (rpcReq: any) => {
       const { jsonrpc, id, method, params } = rpcReq || {};
 
       if (method === "initialize") {
@@ -1108,7 +1715,7 @@ async function createServer() {
           try { toolArgs = JSON.parse(toolArgs); } catch { toolArgs = {}; }
         }
         try {
-          const result = executeToolCall(toolName, toolArgs);
+          const result = await executeToolCall(toolName, toolArgs);
           return { jsonrpc: "2.0", id: id ?? 1, result };
         } catch (err: any) {
           return { jsonrpc: "2.0", id: id ?? 1, error: { code: -32603, message: err.message } };
@@ -1119,10 +1726,11 @@ async function createServer() {
     };
 
     if (Array.isArray(body)) {
-      const responses = body.map(processSingleRpc).filter(Boolean);
+      const resolved = await Promise.all(body.map(processSingleRpc));
+      const responses = resolved.filter(Boolean);
       return res.json(responses);
     } else {
-      const resp = processSingleRpc(body);
+      const resp = await processSingleRpc(body);
       if (!resp) return res.status(200).send();
       return res.json(resp);
     }
@@ -1163,76 +1771,76 @@ async function createServer() {
     });
   });
 
-  apiRouter.post("/api/scene/add", (req, res) => {
+  apiRouter.post("/api/scene/add", async (req, res) => {
     try {
-      const resMsg = executeToolCall("add_object", req.body);
+      const resMsg = await executeToolCall("add_object", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/batch", (req, res) => {
+  apiRouter.post("/api/scene/batch", async (req, res) => {
     try {
-      const resMsg = executeToolCall("batch_add_objects", req.body);
+      const resMsg = await executeToolCall("batch_add_objects", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/attach", (req, res) => {
+  apiRouter.post("/api/scene/attach", async (req, res) => {
     try {
-      const resMsg = executeToolCall("attach_object", req.body);
+      const resMsg = await executeToolCall("attach_object", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/modify", (req, res) => {
+  apiRouter.post("/api/scene/modify", async (req, res) => {
     try {
-      const resMsg = executeToolCall("modify_object", req.body);
+      const resMsg = await executeToolCall("modify_object", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/delete", (req, res) => {
+  apiRouter.post("/api/scene/delete", async (req, res) => {
     try {
-      const resMsg = executeToolCall("delete_object", req.body);
+      const resMsg = await executeToolCall("delete_object", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/clear", (req, res) => {
+  apiRouter.post("/api/scene/clear", async (req, res) => {
     try {
-      const resMsg = executeToolCall("clear_scene", req.body);
+      const resMsg = await executeToolCall("clear_scene", req.body);
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/undo", (req, res) => {
+  apiRouter.post("/api/scene/undo", async (req, res) => {
     try {
-      const resMsg = executeToolCall("undo", {});
+      const resMsg = await executeToolCall("undo", {});
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
   });
 
-  apiRouter.post("/api/scene/snapshot", (req, res) => {
+  apiRouter.post("/api/scene/snapshot", async (req, res) => {
     try {
       const action = String(req.body?.action || 'save').toLowerCase();
       const snapSummary = () => savedSnapshots.map(s => ({ id: s.id, name: s.name, timestamp: s.timestamp, count: s.objects.length }));
 
       if (action === 'restore') {
-        const resMsg = executeToolCall("restore_snapshot", {
+        const resMsg = await executeToolCall("restore_snapshot", {
           id: req.body?.id,
           name: req.body?.name,
         });
@@ -1252,7 +1860,7 @@ async function createServer() {
         }
         res.json({ success: true, snapshots: snapSummary() });
       } else {
-        const resMsg = executeToolCall("save_snapshot", { name: req.body?.name });
+        const resMsg = await executeToolCall("save_snapshot", { name: req.body?.name });
         res.json({ success: true, message: resMsg.content[0].text, snapshots: snapSummary() });
       }
     } catch (err: any) {
@@ -1285,16 +1893,130 @@ async function createServer() {
     }
   });
 
-  apiRouter.post("/api/scene/import", (req, res) => {
+  apiRouter.post("/api/scene/import", async (req, res) => {
     try {
       const content = req.body?.content;
       const fmt = req.body?.format;
       const merge = req.body?.merge !== false;
-      const resMsg = executeToolCall("import_scene", { content, format: fmt, merge });
+      const resMsg = await executeToolCall("import_scene", { content, format: fmt, merge });
       res.json({ success: true, message: resMsg.content[0].text, objects: sceneObjects, groups: sceneGroups });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
+  });
+
+  // Texture library & upload REST APIs (supports JSON base64/data_url/image_url, raw image/*, or multipart/form-data)
+  apiRouter.get("/api/textures", (_req, res) => {
+    res.json({
+      success: true,
+      count: uploadedTextures.length,
+      textures: uploadedTextures.map(formatTextureMeta),
+    });
+  });
+
+  apiRouter.get("/api/textures/:id", (req, res) => {
+    const tex = uploadedTextures.find(t => t.id === req.params.id);
+    if (!tex) {
+      return res.status(404).json({ success: false, error: 'Texture not found' });
+    }
+    const commaIdx = tex.dataUrl.indexOf(',');
+    const buf = Buffer.from(tex.dataUrl.slice(commaIdx + 1), 'base64');
+    res.setHeader('Content-Type', tex.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(buf);
+  });
+
+  apiRouter.post(
+    "/api/textures/upload",
+    express.raw({ type: ['image/*', 'multipart/form-data', 'application/octet-stream'], limit: '6mb' }),
+    async (req, res) => {
+      try {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        let tex: UploadedTexture;
+        let applyTo = String(req.query.apply_to || req.headers['x-apply-to'] || '').trim();
+        let textureRepeat: any = undefined;
+        let bumpScale: any = req.query.bump_scale;
+        let roughness: any = req.query.roughness;
+        let metalness: any = req.query.metalness;
+
+        if (contentType.includes('multipart/form-data')) {
+          if (!Buffer.isBuffer(req.body)) {
+            throw new Error('Invalid multipart upload body');
+          }
+          const parsed = parseMultipartSingleFile(req.body, String(req.headers['content-type'] || ''));
+          const defaultName = parsed.filename ? parsed.filename.replace(/\.[^.]+$/, '') : 'Uploaded Texture';
+          tex = storeTextureBuffer(parsed.fileBuffer, parsed.fields.name || String(req.query.name || defaultName), 'upload');
+          if (!applyTo && parsed.fields.apply_to) applyTo = parsed.fields.apply_to;
+          if (parsed.fields.texture_repeat) {
+            try { textureRepeat = JSON.parse(parsed.fields.texture_repeat); } catch { /* ignore */ }
+          }
+          if (parsed.fields.bump_scale !== undefined) bumpScale = parsed.fields.bump_scale;
+          if (parsed.fields.roughness !== undefined) roughness = parsed.fields.roughness;
+          if (parsed.fields.metalness !== undefined) metalness = parsed.fields.metalness;
+        } else if (contentType.startsWith('image/') || contentType.startsWith('application/octet-stream')) {
+          if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+            throw new Error('Empty binary image upload body');
+          }
+          const rawName = req.query.name || req.headers['x-texture-name'] || 'Uploaded Texture';
+          tex = storeTextureBuffer(req.body, String(rawName), 'upload');
+        } else {
+          const body = req.body || {};
+          if (typeof body.data_url === 'string' && body.data_url.trim()) {
+            const buf = decodeBase64TextureInput(body.data_url, undefined, undefined);
+            tex = storeTextureBuffer(buf, String(body.name || 'Uploaded Texture'), 'upload');
+          } else if (typeof body.base64 === 'string' && body.base64.trim()) {
+            const buf = decodeBase64TextureInput(undefined, body.base64, body.mime_type);
+            tex = storeTextureBuffer(buf, String(body.name || 'Uploaded Texture'), 'upload');
+          } else if (typeof body.image_url === 'string' && body.image_url.trim()) {
+            const fetched = await fetchSafeRemoteImage(body.image_url.trim());
+            let fallbackName = 'Imported Texture';
+            try {
+              const base = path.basename(new URL(body.image_url.trim()).pathname);
+              if (base && base !== '/') fallbackName = base.replace(/\.[^.]+$/, '');
+            } catch { /* ignore */ }
+            tex = storeTextureBuffer(fetched.buffer, String(body.name || fallbackName), 'url');
+          } else {
+            throw new Error('Provide a PNG, JPEG, or WebP image via multipart file, raw image/* body, or JSON { data_url | base64 | image_url }');
+          }
+          if (!applyTo && body.apply_to) applyTo = String(body.apply_to).trim();
+          textureRepeat = body.texture_repeat;
+          if (body.bump_scale !== undefined) bumpScale = body.bump_scale;
+          if (body.roughness !== undefined) roughness = body.roughness;
+          if (body.metalness !== undefined) metalness = body.metalness;
+        }
+
+        let appliedObj: Scene3DObject | null = null;
+        if (applyTo) {
+          appliedObj = applyTextureToObject(tex, applyTo, {
+            texture_repeat: textureRepeat,
+            bump_scale: bumpScale,
+            roughness,
+            metalness,
+          });
+        }
+
+        res.json({
+          success: true,
+          texture: formatTextureMeta(tex),
+          appliedTo: appliedObj ? { id: appliedObj.id, name: appliedObj.name } : null,
+          objects: appliedObj ? sceneObjects : undefined,
+        });
+      } catch (err: any) {
+        const msg = err?.message || 'Texture upload failed';
+        const status = msg.includes('Blocked image URL') ? 403 : msg.includes('exceeds maximum') ? 413 : 400;
+        res.status(status).json({ success: false, error: msg });
+      }
+    }
+  );
+
+  apiRouter.delete("/api/textures/:id", (req, res) => {
+    const before = uploadedTextures.length;
+    uploadedTextures = uploadedTextures.filter(t => t.id !== req.params.id);
+    if (uploadedTextures.length === before) {
+      return res.status(404).json({ success: false, error: 'Texture not found' });
+    }
+    res.json({ success: true, count: uploadedTextures.length });
   });
 
   // Render endpoint returning PNG image or JSON data
@@ -1342,8 +2064,8 @@ async function createServer() {
     res.json(requestLogs);
   });
 
-  apiRouter.post("/api/test-hello", (req, res) => {
-    const result = executeToolCall("hello", req.body);
+  apiRouter.post("/api/test-hello", async (req, res) => {
+    const result = await executeToolCall("hello", req.body);
     addLog('tool_call', { source: 'dashboard_test', args: req.body });
     res.json({ result: result.content[0].text, raw: result });
   });

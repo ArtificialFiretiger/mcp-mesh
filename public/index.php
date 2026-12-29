@@ -42,6 +42,12 @@ $sceneFile = sys_get_temp_dir() . '/mcp_scene_state.json';
 $groupsFile = sys_get_temp_dir() . '/mcp_groups_state.json';
 $snapshotsFile = sys_get_temp_dir() . '/mcp_snapshots_state.json';
 $undoFile = sys_get_temp_dir() . '/mcp_undo_state.json';
+$texturesFile = sys_get_temp_dir() . '/mcp_textures_state.json';
+
+define('MAX_TEXTURE_BYTES', 5 * 1024 * 1024);
+define('MAX_STORED_TEXTURES', 50);
+define('REMOTE_FETCH_TIMEOUT_SEC', 8);
+define('MAX_TEXTURE_REDIRECTS', 3);
 
 function getSceneObjects($sceneFile) {
     if (file_exists($sceneFile)) {
@@ -117,6 +123,339 @@ function getSnapshots($snapshotsFile) {
 function saveSnapshots($snapshotsFile, $snaps) {
     $arr = array_values(is_array($snaps) ? $snaps : []);
     @file_put_contents($snapshotsFile, json_encode($arr));
+}
+
+function getTextures($texturesFile) {
+    if ($texturesFile && file_exists($texturesFile)) {
+        $data = json_decode(@file_get_contents($texturesFile), true);
+        if (is_array($data)) return $data;
+    }
+    return [];
+}
+
+function saveTextures($texturesFile, $textures) {
+    $arr = array_values(is_array($textures) ? $textures : []);
+    @file_put_contents($texturesFile, json_encode($arr));
+}
+
+function sanitizePhpTextureName($raw, $fallback = 'Imported Texture') {
+    $s = trim(preg_replace('/[\x00-\x1f\x7f<>:"\/\\\\|?*]+/', ' ', strval($raw ?? '')));
+    if (strlen($s) > 80) $s = substr($s, 0, 80);
+    return $s !== '' ? $s : $fallback;
+}
+
+function sniffPhpImageMime($bytes) {
+    if (!is_string($bytes) || strlen($bytes) < 12) return null;
+    if (substr($bytes, 0, 8) === "\x89PNG\r\n\x1a\n") return 'image/png';
+    if (substr($bytes, 0, 3) === "\xff\xd8\xff") return 'image/jpeg';
+    if (substr($bytes, 0, 4) === 'RIFF' && substr($bytes, 8, 4) === 'WEBP') return 'image/webp';
+    return null;
+}
+
+function isBlockedPhpIpv4($ip) {
+    $parts = explode('.', $ip);
+    if (count($parts) !== 4) return true;
+    $nums = array_map('intval', $parts);
+    list($a, $b, $c) = $nums;
+    if ($a === 0) return true;
+    if ($a === 10) return true;
+    if ($a === 100 && $b >= 64 && $b <= 127) return true; // CGNAT
+    if ($a === 127) return true;
+    if ($a === 169 && $b === 254) return true; // link-local / metadata
+    if ($a === 172 && $b >= 16 && $b <= 31) return true;
+    if ($a === 192 && $b === 0 && ($c === 0 || $c === 2)) return true;
+    if ($a === 192 && $b === 168) return true;
+    if ($a === 198 && ($b === 18 || $b === 19)) return true;
+    if ($a === 198 && $b === 51 && $c === 100) return true;
+    if ($a === 203 && $b === 0 && $c === 113) return true;
+    if ($a >= 224) return true;
+    return false;
+}
+
+function isBlockedPhpIp($rawIp) {
+    $ip = strtolower(trim(strval($rawIp), "[] \t\r\n"));
+    if (strpos($ip, '%') !== false) {
+        $ip = explode('%', $ip)[0];
+    }
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+        return isBlockedPhpIpv4($ip);
+    }
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+        return true;
+    }
+    if ($ip === '::' || $ip === '::1') return true;
+    $packed = @inet_pton($ip);
+    if ($packed === false || strlen($packed) !== 16) return true;
+    $first = ord($packed[0]);
+    $second = ord($packed[1]);
+    if ($first === 0xfc || $first === 0xfd) return true; // fc00::/7
+    if ($first === 0xfe && ($second & 0xc0) === 0x80) return true; // fe80::/10
+    if ($first === 0xff) return true; // multicast
+    // 2001:db8::/32
+    if (substr($packed, 0, 4) === "\x20\x01\x0d\xb8") return true;
+    // IPv4-mapped ::ffff:0:0/96
+    if (substr($packed, 0, 12) === str_repeat("\x00", 10) . "\xff\xff") {
+        $v4 = inet_ntop(substr($packed, 12, 4));
+        return $v4 === false ? true : isBlockedPhpIpv4($v4);
+    }
+    return false;
+}
+
+function resolveAndValidatePhpHost($host) {
+    $clean = trim($host, "[] \t\r\n");
+    if ($clean === '') throw new Exception('Invalid image URL hostname');
+    if (filter_var($clean, FILTER_VALIDATE_IP) !== false) {
+        if (isBlockedPhpIp($clean)) {
+            throw new Exception('Blocked image URL: private, loopback, or reserved addresses are not allowed');
+        }
+        return $clean;
+    }
+    $ips = [];
+    if (function_exists('dns_get_record')) {
+        $aRecs = @dns_get_record($clean, DNS_A);
+        if (is_array($aRecs)) {
+            foreach ($aRecs as $r) {
+                if (!empty($r['ip'])) $ips[] = $r['ip'];
+            }
+        }
+        $aaaaRecs = @dns_get_record($clean, DNS_AAAA);
+        if (is_array($aaaaRecs)) {
+            foreach ($aaaaRecs as $r) {
+                if (!empty($r['ipv6'])) $ips[] = $r['ipv6'];
+            }
+        }
+    }
+    if (empty($ips) && function_exists('gethostbynamel')) {
+        $res = @gethostbynamel($clean);
+        if (is_array($res)) $ips = $res;
+    }
+    if (empty($ips)) {
+        throw new Exception("Could not resolve image host: $clean");
+    }
+    foreach ($ips as $ip) {
+        if (isBlockedPhpIp($ip)) {
+            throw new Exception('Blocked image URL: hostname resolves to a private, loopback, or reserved address');
+        }
+    }
+    return $ips[0];
+}
+
+function fetchSafePhpRemoteImage($rawUrl, $depth = 0) {
+    if ($depth > MAX_TEXTURE_REDIRECTS) {
+        throw new Exception('Too many redirects while fetching image URL');
+    }
+    $parts = @parse_url(trim($rawUrl));
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        throw new Exception('Invalid image URL');
+    }
+    $scheme = strtolower($parts['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        throw new Exception('Only http:// and https:// image URLs are allowed');
+    }
+    if (!empty($parts['user']) || !empty($parts['pass'])) {
+        throw new Exception('Image URLs with embedded credentials are not allowed');
+    }
+    $host = $parts['host'];
+    $port = isset($parts['port']) ? intval($parts['port']) : ($scheme === 'https' ? 443 : 80);
+    if ($port <= 0 || $port > 65535) throw new Exception('Invalid URL port');
+
+    $resolvedIp = resolveAndValidatePhpHost($host);
+
+    if (function_exists('curl_init')) {
+        $buffer = '';
+        $headers = [];
+        $tooLarge = false;
+        $ch = curl_init($rawUrl);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, REMOTE_FETCH_TIMEOUT_SEC);
+        curl_setopt($ch, CURLOPT_TIMEOUT, REMOTE_FETCH_TIMEOUT_SEC);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, [
+            'Accept: image/png,image/jpeg,image/webp,*/*;q=0.1',
+            'User-Agent: MCP-3D-Scene-Studio/2.0'
+        ]);
+        if (filter_var($host, FILTER_VALIDATE_IP) === false && defined('CURLOPT_RESOLVE')) {
+            $fmtIp = strpos($resolvedIp, ':') !== false ? "[$resolvedIp]" : $resolvedIp;
+            curl_setopt($ch, CURLOPT_RESOLVE, ["{$host}:{$port}:{$fmtIp}"]);
+        }
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function($curl, $headerLine) use (&$headers) {
+            $len = strlen($headerLine);
+            $colon = strpos($headerLine, ':');
+            if ($colon !== false) {
+                $k = strtolower(trim(substr($headerLine, 0, $colon)));
+                $v = trim(substr($headerLine, $colon + 1));
+                $headers[$k] = $v;
+            }
+            return $len;
+        });
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($curl, $chunk) use (&$buffer, &$tooLarge) {
+            if (strlen($buffer) + strlen($chunk) > MAX_TEXTURE_BYTES) {
+                $tooLarge = true;
+                return 0;
+            }
+            $buffer .= $chunk;
+            return strlen($chunk);
+        });
+        $ok = curl_exec($ch);
+        $status = intval(curl_getinfo($ch, CURLINFO_HTTP_CODE));
+        $curlErr = curl_error($ch);
+        curl_close($ch);
+
+        if ($tooLarge) {
+            throw new Exception('Image exceeds maximum allowed size of 5 MB');
+        }
+        if ($status >= 300 && $status < 400 && !empty($headers['location'])) {
+            $loc = $headers['location'];
+            if (!preg_match('#^https?://#i', $loc)) {
+                $prefix = $scheme . '://' . $host . (($scheme === 'https' && $port === 443) || ($scheme === 'http' && $port === 80) ? '' : ":$port");
+                $loc = (strpos($loc, '/') === 0 ? $prefix . $loc : $prefix . '/' . ltrim($loc, '/'));
+            }
+            return fetchSafePhpRemoteImage($loc, $depth + 1);
+        }
+        if ($ok === false && $status === 0) {
+            throw new Exception('Failed to fetch image URL: ' . ($curlErr ?: 'network error'));
+        }
+        if ($status < 200 || $status >= 300) {
+            throw new Exception("Failed to fetch image URL (HTTP $status)");
+        }
+        if (!empty($headers['content-type'])) {
+            $ct = strtolower(trim(explode(';', $headers['content-type'])[0]));
+            if ($ct !== '' && !in_array($ct, ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'], true)) {
+                throw new Exception("Unsupported remote content type '$ct'. Only PNG, JPEG, and WebP images are allowed.");
+            }
+        }
+        $sniffed = sniffPhpImageMime($buffer);
+        if (!$sniffed) {
+            throw new Exception('Remote file is not a valid PNG, JPEG, or WebP image (file signature check failed)');
+        }
+        return ['bytes' => $buffer, 'mimeType' => $sniffed];
+    }
+
+    throw new Exception('Server lacks cURL extension required for remote image_url import. Use data_url, base64, or POST /api/textures/upload instead.');
+}
+
+function formatPhpTextureMeta($tex) {
+    $size = intval($tex['sizeBytes'] ?? 0);
+    return [
+        'id' => $tex['id'] ?? '',
+        'name' => $tex['name'] ?? 'Texture',
+        'mimeType' => $tex['mimeType'] ?? 'image/png',
+        'sizeBytes' => $size,
+        'sizeKb' => round($size / 1024, 1),
+        'source' => $tex['source'] ?? 'upload',
+        'createdAt' => $tex['createdAt'] ?? date('c'),
+        'previewUrl' => '/api/textures/' . ($tex['id'] ?? '')
+    ];
+}
+
+function storePhpTextureBytes($texturesFile, $bytes, $name, $source = 'upload') {
+    if (!is_string($bytes) || strlen($bytes) === 0) {
+        throw new Exception('Image data is empty');
+    }
+    if (strlen($bytes) > MAX_TEXTURE_BYTES) {
+        throw new Exception('Image exceeds maximum allowed size of 5 MB');
+    }
+    $mime = sniffPhpImageMime($bytes);
+    if (!$mime) {
+        throw new Exception('Unsupported or invalid image file. Only PNG, JPEG, and WebP images are allowed (SVG/HTML/scripts are rejected).');
+    }
+    $textures = getTextures($texturesFile);
+    $idBytes = function_exists('random_bytes') ? bin2hex(random_bytes(6)) : substr(md5(uniqid('', true)), 0, 12);
+    $tex = [
+        'id' => 'tex-' . $idBytes,
+        'name' => sanitizePhpTextureName($name),
+        'mimeType' => $mime,
+        'dataUrl' => 'data:' . $mime . ';base64,' . base64_encode($bytes),
+        'sizeBytes' => strlen($bytes),
+        'source' => $source,
+        'createdAt' => date('c')
+    ];
+    $textures[] = $tex;
+    while (count($textures) > MAX_STORED_TEXTURES) {
+        array_shift($textures);
+    }
+    saveTextures($texturesFile, $textures);
+    return $tex;
+}
+
+function decodePhpBase64TextureInput($rawDataUrl = null, $rawBase64 = null, $claimedMime = null) {
+    $b64 = '';
+    if (is_string($rawDataUrl) && trim($rawDataUrl) !== '') {
+        if (!preg_match('/^data:([^;,\s]+);base64,(.+)$/is', trim($rawDataUrl), $m)) {
+            throw new Exception('Invalid data_url format. Expected data:image/(png|jpeg|webp);base64,...');
+        }
+        $mime = strtolower(trim($m[1]));
+        if (!in_array($mime, ['image/png', 'image/jpeg', 'image/webp'], true)) {
+            throw new Exception("Unsupported MIME type '$mime'. Only image/png, image/jpeg, and image/webp are allowed.");
+        }
+        $b64 = preg_replace('/\s+/', '', $m[2]);
+    } elseif (is_string($rawBase64) && trim($rawBase64) !== '') {
+        $mime = is_string($claimedMime) ? strtolower(trim($claimedMime)) : '';
+        if ($mime !== '' && !in_array($mime, ['image/png', 'image/jpeg', 'image/webp'], true)) {
+            throw new Exception("Unsupported MIME type '$mime'. Only image/png, image/jpeg, and image/webp are allowed.");
+        }
+        $b64 = preg_replace('/\s+/', '', trim($rawBase64));
+    } else {
+        throw new Exception('Provide one of: data_url, base64, or image_url');
+    }
+
+    if (ceil((strlen($b64) * 3) / 4) > MAX_TEXTURE_BYTES + 1024) {
+        throw new Exception('Image exceeds maximum allowed size of 5 MB');
+    }
+    $bytes = base64_decode($b64, true);
+    if ($bytes === false) {
+        throw new Exception('Invalid base64 image payload');
+    }
+    return $bytes;
+}
+
+function findPhpStoredTexture($texturesFile, $ref) {
+    $needle = strtolower(trim(strval($ref)));
+    if ($needle === '') return null;
+    $textures = getTextures($texturesFile);
+    foreach ($textures as $t) {
+        if (strtolower(strval($t['id'] ?? '')) === $needle) return $t;
+    }
+    for ($i = count($textures) - 1; $i >= 0; $i--) {
+        if (strtolower(trim(strval($textures[$i]['name'] ?? ''))) === $needle) return $textures[$i];
+    }
+    return null;
+}
+
+function applyPhpTextureToObject($sceneFile, $groupsFile, $undoFile, $tex, $targetRef, $opts = []) {
+    $objects = getSceneObjects($sceneFile);
+    $needle = strtolower(trim(strval($targetRef)));
+    $foundIdx = -1;
+    foreach ($objects as $idx => $o) {
+        if (strtolower(strval($o['id'] ?? '')) === $needle || strtolower(trim(strval($o['name'] ?? ''))) === $needle) {
+            $foundIdx = $idx;
+            break;
+        }
+    }
+    if ($foundIdx < 0) {
+        throw new Exception("Object not found for apply_to/object_id: $targetRef");
+    }
+    pushUndoState($undoFile, $sceneFile, $groupsFile);
+    $objects[$foundIdx]['textureDataUrl'] = $tex['dataUrl'];
+    $objects[$foundIdx]['textureName'] = $tex['name'];
+    if (isset($opts['texture_repeat']) && is_array($opts['texture_repeat']) && count($opts['texture_repeat']) === 2) {
+        $u = min(100.0, max(0.01, floatval($opts['texture_repeat'][0]) ?: 1.0));
+        $v = min(100.0, max(0.01, floatval($opts['texture_repeat'][1]) ?: 1.0));
+        $objects[$foundIdx]['textureRepeat'] = [$u, $v];
+    } elseif (!isset($objects[$foundIdx]['textureRepeat'])) {
+        $objects[$foundIdx]['textureRepeat'] = [1, 1];
+    }
+    if (isset($opts['bump_scale']) && $opts['bump_scale'] !== '' && $opts['bump_scale'] !== null) {
+        $objects[$foundIdx]['bumpScale'] = min(1.0, max(0.0, floatval($opts['bump_scale'])));
+    }
+    if (isset($opts['roughness']) && $opts['roughness'] !== '' && $opts['roughness'] !== null) {
+        $objects[$foundIdx]['roughness'] = min(1.0, max(0.0, floatval($opts['roughness'])));
+    }
+    if (isset($opts['metalness']) && $opts['metalness'] !== '' && $opts['metalness'] !== null) {
+        $objects[$foundIdx]['metalness'] = min(1.0, max(0.0, floatval($opts['metalness'])));
+    }
+    saveSceneObjects($sceneFile, $objects);
+    return $objects[$foundIdx];
 }
 
 function formatPhpSnapshotsSummary($snaps) {
@@ -907,6 +1246,58 @@ $toolsList = [
         ]
     ],
     [
+        "name" => "import_texture",
+        "description" => "Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts data_url, raw base64, or a public http/https image_url. SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.",
+        "inputSchema" => [
+            "type" => "object",
+            "properties" => [
+                "name" => ["type" => "string", "description" => "Human-readable texture name"],
+                "data_url" => ["type" => "string", "description" => "Data URL (data:image/png;base64,...)"],
+                "base64" => ["type" => "string", "description" => "Raw base64 PNG/JPEG/WebP image bytes"],
+                "mime_type" => ["type" => "string", "enum" => ["image/png", "image/jpeg", "image/webp"]],
+                "image_url" => ["type" => "string", "description" => "Public http:// or https:// image URL"],
+                "apply_to" => ["type" => "string", "description" => "Optional object ID or name to apply texture immediately"],
+                "texture_repeat" => ["type" => "array", "items" => ["type" => "number"]],
+                "bump_scale" => ["type" => "number"],
+                "roughness" => ["type" => "number"],
+                "metalness" => ["type" => "number"]
+            ]
+        ]
+    ],
+    [
+        "name" => "list_textures",
+        "description" => "List all uploaded and imported textures stored in the server texture library (metadata only).",
+        "inputSchema" => ["type" => "object", "properties" => (object)[]]
+    ],
+    [
+        "name" => "apply_texture",
+        "description" => "Apply a previously imported texture from the server library to a 3D scene object by texture ID/name and object ID/name.",
+        "inputSchema" => [
+            "type" => "object",
+            "properties" => [
+                "texture_id" => ["type" => "string"],
+                "texture_name" => ["type" => "string"],
+                "object_id" => ["type" => "string"],
+                "texture_repeat" => ["type" => "array", "items" => ["type" => "number"]],
+                "bump_scale" => ["type" => "number"],
+                "roughness" => ["type" => "number"],
+                "metalness" => ["type" => "number"]
+            ],
+            "required" => ["object_id"]
+        ]
+    ],
+    [
+        "name" => "delete_texture",
+        "description" => "Delete a texture from the server texture library by ID or exact name.",
+        "inputSchema" => [
+            "type" => "object",
+            "properties" => [
+                "texture_id" => ["type" => "string"],
+                "texture_name" => ["type" => "string"]
+            ]
+        ]
+    ],
+    [
         "name" => "hello",
         "description" => "Returns a friendly hello response.",
         "inputSchema" => [
@@ -918,7 +1309,8 @@ $toolsList = [
     ]
 ];
 
-function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, $undoFile) {
+function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, $undoFile, $texturesFile = null) {
+    if (!$texturesFile) $texturesFile = $GLOBALS['texturesFile'] ?? (sys_get_temp_dir() . '/mcp_textures_state.json');
     if ($name === 'hello' || $name === 'say_hello') {
         $nameVal = isset($args['name']) && is_string($args['name']) ? trim($args['name']) : '';
         $text = $nameVal !== '' ? "hello, $nameVal!" : "hello";
@@ -1557,6 +1949,78 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
         }
     }
 
+    if ($name === 'import_texture') {
+        $hasDataUrl = isset($args['data_url']) && is_string($args['data_url']) && trim($args['data_url']) !== '';
+        $hasBase64 = isset($args['base64']) && is_string($args['base64']) && trim($args['base64']) !== '';
+        $hasUrl = isset($args['image_url']) && is_string($args['image_url']) && trim($args['image_url']) !== '';
+
+        if ($hasDataUrl || $hasBase64) {
+            $bytes = decodePhpBase64TextureInput($args['data_url'] ?? null, $args['base64'] ?? null, $args['mime_type'] ?? null);
+            $tex = storePhpTextureBytes($texturesFile, $bytes, $args['name'] ?? 'Uploaded Texture', 'upload');
+        } elseif ($hasUrl) {
+            $fetched = fetchSafePhpRemoteImage(trim($args['image_url']));
+            $urlPath = parse_url(trim($args['image_url']), PHP_URL_PATH) ?: '';
+            $fallback = basename($urlPath);
+            $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
+            $tex = storePhpTextureBytes($texturesFile, $fetched['bytes'], $args['name'] ?? $fallback, 'url');
+        } else {
+            throw new Exception("Missing image source. Provide one of 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
+        }
+
+        $appliedObj = null;
+        $applyRef = trim(strval($args['apply_to'] ?? ''));
+        if ($applyRef !== '') {
+            $appliedObj = applyPhpTextureToObject($sceneFile, $groupsFile, $undoFile, $tex, $applyRef, $args);
+        }
+
+        $meta = formatPhpTextureMeta($tex);
+        return ["content" => [["type" => "text", "text" => json_encode([
+            'success' => true,
+            'message' => $appliedObj
+                ? "Imported texture '{$tex['name']}' ({$meta['id']}) and applied to '{$appliedObj['name']}' ({$appliedObj['id']})."
+                : "Imported texture '{$tex['name']}' ({$meta['id']}). Use apply_texture to assign it to a 3D object.",
+            'texture' => $meta,
+            'appliedTo' => $appliedObj ? ['id' => $appliedObj['id'], 'name' => $appliedObj['name']] : null
+        ], JSON_PRETTY_PRINT)]]];
+    }
+
+    if ($name === 'list_textures') {
+        $all = getTextures($texturesFile);
+        $meta = array_map('formatPhpTextureMeta', $all);
+        return ["content" => [["type" => "text", "text" => json_encode([
+            'count' => count($meta),
+            'textures' => $meta
+        ], JSON_PRETTY_PRINT)]]];
+    }
+
+    if ($name === 'apply_texture') {
+        $texRef = trim(strval($args['texture_id'] ?? $args['texture_name'] ?? $args['id'] ?? $args['name'] ?? ''));
+        if ($texRef === '') throw new Exception("Missing 'texture_id' or 'texture_name'");
+        $tex = findPhpStoredTexture($texturesFile, $texRef);
+        if (!$tex) throw new Exception("Texture not found: $texRef");
+        $objRef = trim(strval($args['object_id'] ?? $args['target_id'] ?? $args['target'] ?? ''));
+        if ($objRef === '') throw new Exception("Missing 'object_id'");
+        $updated = applyPhpTextureToObject($sceneFile, $groupsFile, $undoFile, $tex, $objRef, $args);
+        return ["content" => [["type" => "text", "text" => json_encode([
+            'success' => true,
+            'message' => "Applied texture '{$tex['name']}' ({$tex['id']}) to '{$updated['name']}' ({$updated['id']}).",
+            'texture' => formatPhpTextureMeta($tex),
+            'object' => ['id' => $updated['id'], 'name' => $updated['name'], 'textureRepeat' => $updated['textureRepeat'] ?? [1, 1]]
+        ], JSON_PRETTY_PRINT)]]];
+    }
+
+    if ($name === 'delete_texture') {
+        $texRef = trim(strval($args['texture_id'] ?? $args['texture_name'] ?? $args['id'] ?? $args['name'] ?? ''));
+        if ($texRef === '') throw new Exception("Missing 'texture_id' or 'texture_name'");
+        $tex = findPhpStoredTexture($texturesFile, $texRef);
+        if (!$tex) throw new Exception("Texture not found: $texRef");
+        $remaining = array_values(array_filter(getTextures($texturesFile), function($t) use ($tex) {
+            return ($t['id'] ?? '') !== ($tex['id'] ?? '');
+        }));
+        saveTextures($texturesFile, $remaining);
+        return ["content" => [["type" => "text", "text" => "Deleted texture '{$tex['name']}' ({$tex['id']}). Remaining textures: " . count($remaining) . "."]]];
+    }
+
     throw new Exception("Tool not found: $name");
 }
 
@@ -1742,6 +2206,122 @@ if (preg_match('#/api/scene/import/?$#', $uri)) {
         http_response_code(400);
         echo json_encode(["success" => false, "error" => $e->getMessage()]);
     }
+    exit;
+}
+
+// Texture Library & Upload REST Endpoints
+if (preg_match('#/api/textures/upload/?$#', $uri) && $method === 'POST') {
+    header("Content-Type: application/json; charset=utf-8");
+    try {
+        $ct = strtolower($_SERVER['CONTENT_TYPE'] ?? '');
+        $applyTo = trim(strval($_GET['apply_to'] ?? $_SERVER['HTTP_X_APPLY_TO'] ?? ''));
+        $opts = [
+            'bump_scale' => $_GET['bump_scale'] ?? null,
+            'roughness' => $_GET['roughness'] ?? null,
+            'metalness' => $_GET['metalness'] ?? null
+        ];
+        if (!empty($_FILES['file']) && isset($_FILES['file']['tmp_name']) && is_uploaded_file($_FILES['file']['tmp_name'])) {
+            $size = intval($_FILES['file']['size'] ?? 0);
+            if ($size > MAX_TEXTURE_BYTES) {
+                throw new Exception('Image exceeds maximum allowed size of 5 MB');
+            }
+            $bytes = file_get_contents($_FILES['file']['tmp_name']);
+            $defaultName = preg_replace('/\.[^.]+$/', '', basename($_FILES['file']['name'] ?? 'upload.png'));
+            $texName = $_POST['name'] ?? ($_GET['name'] ?? $defaultName);
+            $tex = storePhpTextureBytes($texturesFile, $bytes, $texName, 'upload');
+            if ($applyTo === '' && !empty($_POST['apply_to'])) $applyTo = trim(strval($_POST['apply_to']));
+            if (!empty($_POST['texture_repeat'])) {
+                $tr = json_decode($_POST['texture_repeat'], true);
+                if (is_array($tr)) $opts['texture_repeat'] = $tr;
+            }
+            foreach (['bump_scale', 'roughness', 'metalness'] as $k) {
+                if (isset($_POST[$k])) $opts[$k] = $_POST[$k];
+            }
+        } elseif (strpos($ct, 'image/') === 0 || strpos($ct, 'application/octet-stream') === 0) {
+            $bytes = file_get_contents('php://input');
+            $texName = $_GET['name'] ?? ($_SERVER['HTTP_X_TEXTURE_NAME'] ?? 'Uploaded Texture');
+            $tex = storePhpTextureBytes($texturesFile, $bytes, $texName, 'upload');
+        } else {
+            $body = json_decode(file_get_contents('php://input'), true);
+            if (!is_array($body)) $body = [];
+            if (!empty($body['data_url']) && is_string($body['data_url'])) {
+                $bytes = decodePhpBase64TextureInput($body['data_url'], null, null);
+                $tex = storePhpTextureBytes($texturesFile, $bytes, $body['name'] ?? 'Uploaded Texture', 'upload');
+            } elseif (!empty($body['base64']) && is_string($body['base64'])) {
+                $bytes = decodePhpBase64TextureInput(null, $body['base64'], $body['mime_type'] ?? null);
+                $tex = storePhpTextureBytes($texturesFile, $bytes, $body['name'] ?? 'Uploaded Texture', 'upload');
+            } elseif (!empty($body['image_url']) && is_string($body['image_url'])) {
+                $fetched = fetchSafePhpRemoteImage(trim($body['image_url']));
+                $urlPath = parse_url(trim($body['image_url']), PHP_URL_PATH) ?: '';
+                $fallback = basename($urlPath);
+                $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
+                $tex = storePhpTextureBytes($texturesFile, $fetched['bytes'], $body['name'] ?? $fallback, 'url');
+            } else {
+                throw new Exception('Provide a PNG, JPEG, or WebP image via multipart file, raw image/* body, or JSON { data_url | base64 | image_url }');
+            }
+            if ($applyTo === '' && !empty($body['apply_to'])) $applyTo = trim(strval($body['apply_to']));
+            $opts = array_merge($opts, $body);
+        }
+
+        $appliedObj = null;
+        if ($applyTo !== '') {
+            $appliedObj = applyPhpTextureToObject($sceneFile, $groupsFile, $undoFile, $tex, $applyTo, $opts);
+        }
+
+        $resp = [
+            'success' => true,
+            'texture' => formatPhpTextureMeta($tex),
+            'appliedTo' => $appliedObj ? ['id' => $appliedObj['id'], 'name' => $appliedObj['name']] : null
+        ];
+        if ($appliedObj) $resp['objects'] = getSceneObjects($sceneFile);
+        echo json_encode($resp);
+    } catch (Exception $e) {
+        $msg = $e->getMessage();
+        http_response_code(strpos($msg, 'Blocked image URL') !== false ? 403 : (strpos($msg, 'exceeds maximum') !== false ? 413 : 400));
+        echo json_encode(['success' => false, 'error' => $msg]);
+    }
+    exit;
+}
+
+if (preg_match('#/api/textures/([a-zA-Z0-9_\-]+)/?$#', $uri, $texMatch)) {
+    $texId = $texMatch[1];
+    $textures = getTextures($texturesFile);
+    if ($method === 'DELETE') {
+        header("Content-Type: application/json; charset=utf-8");
+        $filtered = array_values(array_filter($textures, function($t) use ($texId) {
+            return ($t['id'] ?? '') !== $texId;
+        }));
+        if (count($filtered) === count($textures)) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'error' => 'Texture not found']);
+            exit;
+        }
+        saveTextures($texturesFile, $filtered);
+        echo json_encode(['success' => true, 'count' => count($filtered)]);
+        exit;
+    }
+    foreach ($textures as $t) {
+        if (($t['id'] ?? '') === $texId) {
+            $dataUrl = $t['dataUrl'] ?? '';
+            $comma = strpos($dataUrl, ',');
+            $bytes = $comma !== false ? base64_decode(substr($dataUrl, $comma + 1)) : '';
+            header('Content-Type: ' . ($t['mimeType'] ?? 'image/png'));
+            header('X-Content-Type-Options: nosniff');
+            header('Cache-Control: public, max-age=3600');
+            echo $bytes;
+            exit;
+        }
+    }
+    header("Content-Type: application/json; charset=utf-8");
+    http_response_code(404);
+    echo json_encode(['success' => false, 'error' => 'Texture not found']);
+    exit;
+}
+
+if (preg_match('#/api/textures/?$#', $uri)) {
+    header("Content-Type: application/json; charset=utf-8");
+    $meta = array_map('formatPhpTextureMeta', getTextures($texturesFile));
+    echo json_encode(['success' => true, 'count' => count($meta), 'textures' => $meta]);
     exit;
 }
 

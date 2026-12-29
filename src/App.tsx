@@ -683,7 +683,7 @@ export default function App() {
                   /mcp-server
                 </span>
               </div>
-              <p className="text-xs text-slate-400">20 MCP Tools • Visual 3D Screenshot Render • OBJ & glTF Import/Export • Groups & Snapping</p>
+              <p className="text-xs text-slate-400">24 MCP Tools • Visual 3D Screenshot Render • Texture Import • OBJ & glTF • Groups & Snapping</p>
             </div>
           </div>
 
@@ -1303,7 +1303,7 @@ export default function App() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Zap className="w-4 h-4 text-amber-400" />
-                  <h2 className="text-base font-semibold text-white">Interactive MCP Tool Tester (20 Tools)</h2>
+                  <h2 className="text-base font-semibold text-white">Interactive MCP Tool Tester (24 Tools)</h2>
                 </div>
                 <span className="text-xs font-mono bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-slate-400">
                   tools/call
@@ -1328,6 +1328,27 @@ export default function App() {
                           merge: true,
                           content: "o ImportedBox\nv -0.5 0.5 -0.5\nv 0.5 0.5 -0.5\nv 0.5 1.5 -0.5\nv -0.5 1.5 -0.5\nv -0.5 0.5 0.5\nv 0.5 0.5 0.5\nv 0.5 1.5 0.5\nv -0.5 1.5 0.5\nf 5 6 7\nf 5 7 8"
                         }, null, 2));
+                      } else if (t === 'import_texture') {
+                        setTesterArgs(JSON.stringify({
+                          name: 'Sample Blue Tile',
+                          data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+                          apply_to: objects[0]?.id || 'obj-cube-1',
+                          texture_repeat: [2, 2]
+                        }, null, 2));
+                      } else if (t === 'apply_texture') {
+                        setTesterArgs(JSON.stringify({
+                          texture_id: 'tex-...',
+                          object_id: objects[0]?.id || 'obj-cube-1',
+                          texture_repeat: [2, 2],
+                          roughness: 0.5,
+                          metalness: 0.1
+                        }, null, 2));
+                      } else if (t === 'delete_texture') {
+                        setTesterArgs(JSON.stringify({
+                          texture_id: 'tex-...'
+                        }, null, 2));
+                      } else if (t === 'list_textures') {
+                        setTesterArgs('{}');
                       } else if (t === 'batch_add_objects') {
                         setTesterArgs(JSON.stringify({
                           group_name: 'Robot',
@@ -1376,6 +1397,10 @@ export default function App() {
                     <option value="render_scene">render_scene (Screenshot Image)</option>
                     <option value="export_scene">export_scene (OBJ / glTF 2.0)</option>
                     <option value="import_scene">import_scene (OBJ / glTF 2.0)</option>
+                    <option value="import_texture">import_texture (Upload / URL Image)</option>
+                    <option value="list_textures">list_textures (Server Library)</option>
+                    <option value="apply_texture">apply_texture (Assign to Object)</option>
+                    <option value="delete_texture">delete_texture</option>
                     <option value="batch_add_objects">batch_add_objects (Multi-shape create)</option>
                     <option value="attach_object">attach_object (Connection Points)</option>
                     <option value="list_objects">list_objects (Full transforms & bbox)</option>
@@ -1891,7 +1916,7 @@ export default function App() {
 
       {/* Footer */}
       <footer className="border-t border-slate-900 py-3 px-6 text-center text-xs text-slate-500">
-        3D Scene Studio • 20 MCP Tools • Texture Creator • OBJ &amp; glTF Support • Subdirectory: /mcp-server
+        3D Scene Studio • 24 MCP Tools • Texture Creator &amp; Import • OBJ &amp; glTF Support • Subdirectory: /mcp-server
       </footer>
     </div>
   );
