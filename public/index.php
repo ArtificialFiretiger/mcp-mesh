@@ -240,11 +240,102 @@ function resolveAndValidatePhpHost($host) {
     return $ips[0];
 }
 
+function isSameHostPhpHostname($host) {
+    $normalize = function($h) {
+        $h = strtolower(trim(strval($h)));
+        $h = preg_replace('/:\d+$/', '', $h);
+        $h = trim($h, '[]');
+        if (strpos($h, 'www.') === 0) $h = substr($h, 4);
+        return $h;
+    };
+    $target = $normalize($host);
+    if ($target === '') return false;
+    $candidates = [
+        $_SERVER['HTTP_HOST'] ?? '',
+        $_SERVER['HTTP_X_FORWARDED_HOST'] ?? '',
+        $_SERVER['SERVER_NAME'] ?? '',
+    ];
+    foreach ($candidates as $c) {
+        $first = trim(explode(',', $c)[0]);
+        if ($first !== '' && $normalize($first) === $target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function readSameSitePhpImage($rawPath, $throwOnFailure = false) {
+    $docRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+    $realDocRoot = $docRoot !== '' ? realpath($docRoot) : false;
+    if ($realDocRoot === false || !is_dir($realDocRoot)) {
+        if ($throwOnFailure) throw new Exception('Site document root is not available for site_path imports');
+        return null;
+    }
+
+    $pathOnly = parse_url(trim(strval($rawPath)), PHP_URL_PATH);
+    if (!is_string($pathOnly) || $pathOnly === '') {
+        if ($throwOnFailure) throw new Exception('Invalid site_path');
+        return null;
+    }
+    $decoded = rawurldecode($pathOnly);
+    if (strpos($decoded, "\0") !== false || strpos($decoded, '\\') !== false) {
+        if ($throwOnFailure) throw new Exception('Invalid characters in site_path');
+        return null;
+    }
+    $trimmed = ltrim($decoded, '/');
+    if ($trimmed === '') {
+        if ($throwOnFailure) throw new Exception('Empty site_path');
+        return null;
+    }
+    $segments = explode('/', $trimmed);
+    foreach ($segments as $seg) {
+        if ($seg === '' || $seg === '.' || $seg === '..' || strpos($seg, '.') === 0) {
+            if ($throwOnFailure) throw new Exception('Blocked site_path: traversal and hidden files are not allowed');
+            return null;
+        }
+    }
+    $ext = strtolower(pathinfo($trimmed, PATHINFO_EXTENSION));
+    if (!in_array($ext, ['png', 'jpg', 'jpeg', 'webp'], true)) {
+        if ($throwOnFailure) throw new Exception('Unsupported file extension in site_path. Only .png, .jpg, .jpeg, and .webp are allowed.');
+        return null;
+    }
+
+    $candidate = $realDocRoot . DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, $segments);
+    $realPath = realpath($candidate);
+    $rootPrefix = rtrim($realDocRoot, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+    if ($realPath === false || strpos($realPath, $rootPrefix) !== 0 || !is_file($realPath) || !is_readable($realPath)) {
+        if ($throwOnFailure) throw new Exception("Same-site image file not found: /$trimmed");
+        return null;
+    }
+    $size = @filesize($realPath);
+    if ($size === false || $size <= 0) {
+        if ($throwOnFailure) throw new Exception('Image file is empty');
+        return null;
+    }
+    if ($size > MAX_TEXTURE_BYTES) {
+        throw new Exception('Image exceeds maximum allowed size of 5 MB');
+    }
+    $bytes = @file_get_contents($realPath);
+    if ($bytes === false) {
+        if ($throwOnFailure) throw new Exception('Failed to read image file');
+        return null;
+    }
+    $mime = sniffPhpImageMime($bytes);
+    if (!$mime) {
+        throw new Exception('Site file is not a valid PNG, JPEG, or WebP image (file signature check failed)');
+    }
+    return ['bytes' => $bytes, 'mimeType' => $mime];
+}
+
 function fetchSafePhpRemoteImage($rawUrl, $depth = 0) {
     if ($depth > MAX_TEXTURE_REDIRECTS) {
         throw new Exception('Too many redirects while fetching image URL');
     }
-    $parts = @parse_url(trim($rawUrl));
+    $trimmedUrl = trim($rawUrl);
+    if (strpos($trimmedUrl, '/') === 0 && strpos($trimmedUrl, '//') !== 0) {
+        return readSameSitePhpImage($trimmedUrl, true);
+    }
+    $parts = @parse_url($trimmedUrl);
     if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
         throw new Exception('Invalid image URL');
     }
@@ -258,6 +349,13 @@ function fetchSafePhpRemoteImage($rawUrl, $depth = 0) {
     $host = $parts['host'];
     $port = isset($parts['port']) ? intval($parts['port']) : ($scheme === 'https' ? 443 : 80);
     if ($port <= 0 || $port > 65535) throw new Exception('Invalid URL port');
+
+    // If URL targets this same website host, read directly from DOCUMENT_ROOT first
+    // to preserve original image bytes and avoid CDN/firewall/hairpin failures.
+    if (isSameHostPhpHostname($host) && !empty($parts['path'])) {
+        $local = readSameSitePhpImage($parts['path'], false);
+        if ($local !== null) return $local;
+    }
 
     $resolvedIp = resolveAndValidatePhpHost($host);
 
@@ -783,50 +881,391 @@ function renderPhpScenePng($objects, $angle = 'isometric', $w = 640, $h = 480) {
     ];
 }
 
-function exportPhpSceneToObj($objects) {
+function phpSafeSlug($raw, $fallback = 'item') {
+    $s = trim(preg_replace('/[^a-zA-Z0-9_-]+/', '_', strval($raw ?? '')), '_');
+    return $s !== '' ? $s : $fallback;
+}
+
+function phpParseDataUrlMeta($dataUrl) {
+    if (!is_string($dataUrl) || $dataUrl === '') return null;
+    if (!preg_match('/^data:(image\/(?:png|jpeg|jpg|webp));base64,/i', $dataUrl, $m)) return null;
+    $mime = strtolower($m[1]);
+    if ($mime === 'image/jpg') $mime = 'image/jpeg';
+    $ext = $mime === 'image/jpeg' ? 'jpg' : ($mime === 'image/webp' ? 'webp' : 'png');
+    return ['mimeType' => $mime, 'ext' => $ext];
+}
+
+function generatePhpMeshTriangles($obj) {
+    $pos = is_array($obj['position'] ?? null) ? $obj['position'] : [0, 0, 0];
+    $rot = is_array($obj['rotation'] ?? null) ? $obj['rotation'] : [0, 0, 0];
+    $scl = is_array($obj['scale'] ?? null) ? $obj['scale'] : [1, 1, 1];
+    $px = floatval($pos[0] ?? 0); $py = floatval($pos[1] ?? 0); $pz = floatval($pos[2] ?? 0);
+    $rx = floatval($rot[0] ?? 0) * M_PI / 180.0;
+    $ry = floatval($rot[1] ?? 0) * M_PI / 180.0;
+    $rz = floatval($rot[2] ?? 0) * M_PI / 180.0;
+    $sx = floatval($scl[0] ?? 1); $sy = floatval($scl[1] ?? 1); $sz = floatval($scl[2] ?? 1);
+
+    $cosX = cos($rx); $sinX = sin($rx);
+    $cosY = cos($ry); $sinY = sin($ry);
+    $cosZ = cos($rz); $sinZ = sin($rz);
+
+    $transform = function($lx, $ly, $lz) use ($sx, $sy, $sz, $cosX, $sinX, $cosY, $sinY, $cosZ, $sinZ, $px, $py, $pz) {
+        $x = $lx * $sx; $y = $ly * $sy; $z = $lz * $sz;
+        $y1 = $y * $cosX - $z * $sinX;
+        $z1 = $y * $sinX + $z * $cosX;
+        $x1 = $x;
+        $x2 = $x1 * $cosY + $z1 * $sinY;
+        $z2 = -$x1 * $sinY + $z1 * $cosY;
+        $y2 = $y1;
+        $x3 = $x2 * $cosZ - $y2 * $sinZ;
+        $y3 = $x2 * $sinZ + $y2 * $cosZ;
+        return [$x3 + $px, $y3 + $py, $z2 + $pz];
+    };
+
+    $type = strtolower($obj['type'] ?? 'box');
+    $tris = [];
+    $uv00 = [0, 0]; $uv10 = [1, 0]; $uv11 = [1, 1]; $uv01 = [0, 1];
+
+    if ($type === 'pyramid') {
+        $s = 0.6; $h = 0.7;
+        $tip = $transform(0, $h, 0);
+        $b0 = $transform(-$s, -$h, -$s);
+        $b1 = $transform($s, -$h, -$s);
+        $b2 = $transform($s, -$h, $s);
+        $b3 = $transform(-$s, -$h, $s);
+        $uvTip = [0.5, 1];
+        $tris = [
+            [$b0, $b3, $tip, $uv00, $uv10, $uvTip],
+            [$b3, $b2, $tip, $uv00, $uv10, $uvTip],
+            [$b2, $b1, $tip, $uv00, $uv10, $uvTip],
+            [$b1, $b0, $tip, $uv00, $uv10, $uvTip],
+            [$b0, $b1, $b2, $uv00, $uv10, $uv11],
+            [$b0, $b2, $b3, $uv00, $uv11, $uv01],
+        ];
+    } elseif ($type === 'plane') {
+        $s = 0.8;
+        $v0 = $transform(-$s, 0, -$s);
+        $v1 = $transform($s, 0, -$s);
+        $v2 = $transform($s, 0, $s);
+        $v3 = $transform(-$s, 0, $s);
+        $tris = [
+            [$v0, $v3, $v2, $uv01, $uv00, $uv10],
+            [$v0, $v2, $v1, $uv01, $uv10, $uv11],
+        ];
+    } elseif ($type === 'sphere') {
+        $rings = 12; $segs = 18; $r = 0.75;
+        $grid = []; $uvGrid = [];
+        for ($i = 0; $i <= $rings; $i++) {
+            $phi = ($i * M_PI) / $rings;
+            $grid[$i] = []; $uvGrid[$i] = [];
+            for ($j = 0; $j <= $segs; $j++) {
+                $th = ($j * 2 * M_PI) / $segs;
+                $grid[$i][$j] = $transform($r * sin($phi) * cos($th), $r * cos($phi), $r * sin($phi) * sin($th));
+                $uvGrid[$i][$j] = [$j / $segs, 1.0 - $i / $rings];
+            }
+        }
+        for ($i = 0; $i < $rings; $i++) {
+            for ($j = 0; $j < $segs; $j++) {
+                $tris[] = [$grid[$i][$j], $grid[$i+1][$j+1], $grid[$i+1][$j], $uvGrid[$i][$j], $uvGrid[$i+1][$j+1], $uvGrid[$i+1][$j]];
+                $tris[] = [$grid[$i][$j], $grid[$i][$j+1], $grid[$i+1][$j+1], $uvGrid[$i][$j], $uvGrid[$i][$j+1], $uvGrid[$i+1][$j+1]];
+            }
+        }
+    } elseif ($type === 'capsule') {
+        $segs = 16; $capRings = 5; $r = 0.4; $halfH = 0.4;
+        $profile = [];
+        $totalH = 2.0 * ($halfH + $r);
+        for ($i = 0; $i <= $capRings; $i++) {
+            $phi = ($i / $capRings) * (M_PI / 2.0);
+            $y = $halfH + $r * cos($phi);
+            $profile[] = [$y, $r * sin($phi), ($y + $halfH + $r) / $totalH];
+        }
+        for ($i = 0; $i <= $capRings; $i++) {
+            $phi = M_PI / 2.0 + ($i / $capRings) * (M_PI / 2.0);
+            $y = -$halfH + $r * cos($phi);
+            $profile[] = [$y, $r * sin($phi), ($y + $halfH + $r) / $totalH];
+        }
+        $grid = []; $uvGrid = [];
+        foreach ($profile as $i => $p) {
+            $grid[$i] = []; $uvGrid[$i] = [];
+            for ($j = 0; $j <= $segs; $j++) {
+                $th = ($j * 2 * M_PI) / $segs;
+                $grid[$i][$j] = $transform($p[1] * cos($th), $p[0], $p[1] * sin($th));
+                $uvGrid[$i][$j] = [$j / $segs, $p[2]];
+            }
+        }
+        for ($i = 0; $i < count($profile) - 1; $i++) {
+            for ($j = 0; $j < $segs; $j++) {
+                $tris[] = [$grid[$i][$j], $grid[$i+1][$j+1], $grid[$i+1][$j], $uvGrid[$i][$j], $uvGrid[$i+1][$j+1], $uvGrid[$i+1][$j]];
+                $tris[] = [$grid[$i][$j], $grid[$i][$j+1], $grid[$i+1][$j+1], $uvGrid[$i][$j], $uvGrid[$i][$j+1], $uvGrid[$i+1][$j+1]];
+            }
+        }
+    } elseif ($type === 'cylinder') {
+        $segs = 16; $r = 0.6; $halfH = 0.6;
+        $topCap = $transform(0, $halfH, 0);
+        $botCap = $transform(0, -$halfH, 0);
+        $uvC = [0.5, 0.5];
+        $topRing = []; $botRing = []; $capUv = [];
+        for ($j = 0; $j <= $segs; $j++) {
+            $th = ($j * 2 * M_PI) / $segs;
+            $c = cos($th); $s = sin($th);
+            $topRing[$j] = $transform($r * $c, $halfH, $r * $s);
+            $botRing[$j] = $transform($r * $c, -$halfH, $r * $s);
+            $capUv[$j] = [0.5 + 0.5 * $c, 0.5 + 0.5 * $s];
+        }
+        for ($j = 0; $j < $segs; $j++) {
+            $u0 = $j / $segs; $u1 = ($j + 1) / $segs;
+            $tris[] = [$topRing[$j], $botRing[$j+1], $botRing[$j], [$u0, 1], [$u1, 0], [$u0, 0]];
+            $tris[] = [$topRing[$j], $topRing[$j+1], $botRing[$j+1], [$u0, 1], [$u1, 1], [$u1, 0]];
+            $tris[] = [$topCap, $topRing[$j+1], $topRing[$j], $uvC, $capUv[$j+1], $capUv[$j]];
+            $tris[] = [$botCap, $botRing[$j], $botRing[$j+1], $uvC, $capUv[$j], $capUv[$j+1]];
+        }
+    } elseif ($type === 'cone') {
+        $segs = 18; $r = 0.7; $h = 0.7;
+        $tip = $transform(0, $h, 0);
+        $botC = $transform(0, -$h, 0);
+        $uvC = [0.5, 0.5];
+        $ring = []; $capUv = [];
+        for ($j = 0; $j <= $segs; $j++) {
+            $th = ($j * 2 * M_PI) / $segs;
+            $c = cos($th); $s = sin($th);
+            $ring[$j] = $transform($r * $c, -$h, $r * $s);
+            $capUv[$j] = [0.5 + 0.5 * $c, 0.5 + 0.5 * $s];
+        }
+        for ($j = 0; $j < $segs; $j++) {
+            $u0 = $j / $segs; $u1 = ($j + 1) / $segs;
+            $tris[] = [$tip, $ring[$j+1], $ring[$j], [($u0 + $u1) / 2.0, 1], [$u1, 0], [$u0, 0]];
+            $tris[] = [$botC, $ring[$j], $ring[$j+1], $uvC, $capUv[$j], $capUv[$j+1]];
+        }
+    } elseif ($type === 'torus') {
+        $radSeg = 18; $tubSeg = 12; $R = 0.6; $tubeR = 0.22;
+        $grid = []; $uvGrid = [];
+        for ($i = 0; $i <= $radSeg; $i++) {
+            $u = ($i * 2 * M_PI) / $radSeg;
+            $grid[$i] = []; $uvGrid[$i] = [];
+            for ($j = 0; $j <= $tubSeg; $j++) {
+                $v = ($j * 2 * M_PI) / $tubSeg;
+                $x = ($R + $tubeR * cos($v)) * cos($u);
+                $y = ($R + $tubeR * cos($v)) * sin($u);
+                $z = $tubeR * sin($v);
+                $grid[$i][$j] = $transform($x, $y, $z);
+                $uvGrid[$i][$j] = [$i / $radSeg, $j / $tubSeg];
+            }
+        }
+        for ($i = 0; $i < $radSeg; $i++) {
+            for ($j = 0; $j < $tubSeg; $j++) {
+                $tris[] = [$grid[$i][$j], $grid[$i+1][$j], $grid[$i+1][$j+1], $uvGrid[$i][$j], $uvGrid[$i+1][$j], $uvGrid[$i+1][$j+1]];
+                $tris[] = [$grid[$i][$j], $grid[$i+1][$j+1], $grid[$i][$j+1], $uvGrid[$i][$j], $uvGrid[$i+1][$j+1], $uvGrid[$i][$j+1]];
+            }
+        }
+    } elseif ($type === 'curved_tube') {
+        $pts = (!empty($obj['points']) && is_array($obj['points']) && count($obj['points']) >= 2)
+            ? $obj['points']
+            : [[0, 0, 0], [0.2, 0.6, 0.1], [-0.1, 1.2, 0.3], [0.4, 1.7, 0.5]];
+        $r = 0.15; $segs = 10;
+        $rings = []; $uvGrid = [];
+        $nPts = count($pts);
+        for ($i = 0; $i < $nPts; $i++) {
+            $curr = $pts[$i];
+            $next = $pts[min($i + 1, $nPts - 1)];
+            $prev = $pts[max($i - 1, 0)];
+            $tx = floatval($next[0]) - floatval($prev[0]);
+            $ty = floatval($next[1]) - floatval($prev[1]);
+            $tz = floatval($next[2]) - floatval($prev[2]);
+            $tlen = sqrt($tx*$tx + $ty*$ty + $tz*$tz) ?: 1.0;
+            $tx /= $tlen; $ty /= $tlen; $tz /= $tlen;
+
+            $refX = abs($tx) < 0.9 ? 1.0 : 0.0;
+            $refY = abs($tx) < 0.9 ? 0.0 : 1.0;
+            $bx = -$tz * $refY;
+            $by = $tz * $refX;
+            $bz = $tx * $refY - $ty * $refX;
+            $blen = sqrt($bx*$bx + $by*$by + $bz*$bz) ?: 1.0;
+            $bx /= $blen; $by /= $blen; $bz /= $blen;
+
+            $nx = $by * $tz - $bz * $ty;
+            $ny = $bz * $tx - $bx * $tz;
+            $nz = $bx * $ty - $by * $tx;
+
+            $rings[$i] = []; $uvGrid[$i] = [];
+            $vCoord = $nPts > 1 ? $i / ($nPts - 1) : 0.0;
+            for ($j = 0; $j <= $segs; $j++) {
+                $th = ($j * 2 * M_PI) / $segs;
+                $cosT = cos($th) * $r; $sinT = sin($th) * $r;
+                $rings[$i][$j] = $transform(
+                    floatval($curr[0]) + $bx * $cosT + $nx * $sinT,
+                    floatval($curr[1]) + $by * $cosT + $ny * $sinT,
+                    floatval($curr[2]) + $bz * $cosT + $nz * $sinT
+                );
+                $uvGrid[$i][$j] = [$j / $segs, $vCoord];
+            }
+        }
+        for ($i = 0; $i < $nPts - 1; $i++) {
+            for ($j = 0; $j < $segs; $j++) {
+                $tris[] = [$rings[$i][$j], $rings[$i+1][$j], $rings[$i+1][$j+1], $uvGrid[$i][$j], $uvGrid[$i+1][$j], $uvGrid[$i+1][$j+1]];
+                $tris[] = [$rings[$i][$j], $rings[$i+1][$j+1], $rings[$i][$j+1], $uvGrid[$i][$j], $uvGrid[$i+1][$j+1], $uvGrid[$i][$j+1]];
+            }
+        }
+    } else {
+        $s = 0.5;
+        $v = [
+            $transform(-$s, -$s, -$s), $transform($s, -$s, -$s), $transform($s, $s, -$s), $transform(-$s, $s, -$s),
+            $transform(-$s, -$s, $s), $transform($s, -$s, $s), $transform($s, $s, $s), $transform(-$s, $s, $s),
+        ];
+        $tris = [
+            [$v[4], $v[5], $v[6], $uv00, $uv10, $uv11], [$v[4], $v[6], $v[7], $uv00, $uv11, $uv01],
+            [$v[1], $v[0], $v[3], $uv00, $uv10, $uv11], [$v[1], $v[3], $v[2], $uv00, $uv11, $uv01],
+            [$v[3], $v[7], $v[6], $uv01, $uv00, $uv10], [$v[3], $v[6], $v[2], $uv01, $uv10, $uv11],
+            [$v[0], $v[1], $v[5], $uv00, $uv10, $uv11], [$v[0], $v[5], $v[4], $uv00, $uv11, $uv01],
+            [$v[0], $v[4], $v[7], $uv00, $uv10, $uv11], [$v[0], $v[7], $v[3], $uv00, $uv11, $uv01],
+            [$v[5], $v[1], $v[2], $uv00, $uv10, $uv11], [$v[5], $v[2], $v[6], $uv00, $uv11, $uv01],
+        ];
+    }
+    return $tris;
+}
+
+function phpHexToRgb01($hex) {
+    $clean = ltrim(strval($hex ?? '#6366f1'), '#');
+    if (strlen($clean) === 3) {
+        $clean = $clean[0].$clean[0].$clean[1].$clean[1].$clean[2].$clean[2];
+    }
+    if (strlen($clean) < 6) return [0.388, 0.4, 0.945];
+    return [
+        round(hexdec(substr($clean, 0, 2)) / 255.0, 4),
+        round(hexdec(substr($clean, 2, 2)) / 255.0, 4),
+        round(hexdec(substr($clean, 4, 2)) / 255.0, 4),
+    ];
+}
+
+function exportPhpSceneToMtl($objects) {
+    $lines = [
+        "# Wavefront MTL Material Library",
+        "# Exported by MCP 3D Scene Server",
+        ""
+    ];
+    $textures = [];
+    $seen = [];
+
+    $registerTex = function($dataUrl, $label) use (&$textures, &$seen) {
+        $info = phpParseDataUrlMeta($dataUrl);
+        if (!$info) return null;
+        $key = md5($dataUrl);
+        if (isset($seen[$key])) return $seen[$key];
+        $filename = phpSafeSlug($label, 'texture') . '_' . (count($textures) + 1) . '.' . $info['ext'];
+        $seen[$key] = $filename;
+        $textures[] = [
+            'filename' => $filename,
+            'mimeType' => $info['mimeType'],
+            'dataUrl' => $dataUrl
+        ];
+        return $filename;
+    };
+
+    foreach ($objects as $obj) {
+        $matName = 'mat_' . phpSafeSlug($obj['id'] ?? 'obj', 'obj');
+        list($r, $g, $b) = phpHexToRgb01($obj['color'] ?? '#6366f1');
+        $rough = max(0.0, min(1.0, floatval($obj['roughness'] ?? 0.3)));
+        $metal = max(0.0, min(1.0, floatval($obj['metalness'] ?? 0.2)));
+        $ns = intval(round((1.0 - $rough) * (1.0 - $rough) * 900.0)) + 1;
+        $spec = 0.04 + 0.96 * $metal * (1.0 - $rough * 0.5);
+        $rep = (isset($obj['textureRepeat']) && is_array($obj['textureRepeat']) && count($obj['textureRepeat']) === 2)
+            ? [floatval($obj['textureRepeat'][0]) ?: 1.0, floatval($obj['textureRepeat'][1]) ?: 1.0]
+            : [1.0, 1.0];
+
+        $lines[] = "newmtl $matName";
+        $lines[] = "# Object: " . ($obj['name'] ?? 'Object');
+        $lines[] = "Ka 0.1000 0.1000 0.1000";
+        $lines[] = sprintf("Kd %.4f %.4f %.4f", $r, $g, $b);
+        $lines[] = sprintf("Ks %.4f %.4f %.4f", $spec, $spec, $spec);
+        $lines[] = "Ns $ns";
+        $lines[] = sprintf("Pr %.4f", $rough);
+        $lines[] = sprintf("Pm %.4f", $metal);
+        $lines[] = "d 1.0";
+        $lines[] = "illum 2";
+
+        if (!empty($obj['textureDataUrl'])) {
+            $tf = $registerTex($obj['textureDataUrl'], $obj['textureName'] ?? (($obj['name'] ?? 'obj') . '_albedo'));
+            if ($tf) {
+                $scalePrefix = ($rep[0] != 1.0 || $rep[1] != 1.0) ? sprintf("-s %.3f %.3f 1 ", $rep[0], $rep[1]) : '';
+                $lines[] = "map_Kd {$scalePrefix}{$tf}";
+            }
+        }
+        if (!empty($obj['bumpMapDataUrl'])) {
+            $bf = $registerTex($obj['bumpMapDataUrl'], ($obj['textureName'] ?? ($obj['name'] ?? 'obj')) . '_bump');
+            if ($bf) {
+                $bm = max(0.0, min(1.0, floatval($obj['bumpScale'] ?? 0.05)));
+                $scalePrefix = ($rep[0] != 1.0 || $rep[1] != 1.0) ? sprintf("-s %.3f %.3f 1 ", $rep[0], $rep[1]) : '';
+                $lines[] = sprintf("bump -bm %.4f %s%s", $bm, $scalePrefix, $bf);
+            }
+        }
+        $lines[] = "";
+    }
+
+    return ['mtl' => implode("\n", $lines), 'textures' => $textures];
+}
+
+function exportPhpSceneToObj($objects, $mtlFilename = 'scene.mtl') {
     $lines = [
         "# Wavefront OBJ File",
         "# Exported by MCP 3D Scene Server",
         "# Object count: " . count($objects),
         "# Units: Y-Up, X-Right, Z-Forward",
+        "mtllib $mtlFilename",
         ""
     ];
     $vOffset = 1;
+    $vtOffset = 1;
+    $vnOffset = 1;
+
     foreach ($objects as $obj) {
-        $name = preg_replace('/\s+/', '_', $obj['name'] ?? 'Object');
+        $name = phpSafeSlug($obj['name'] ?? 'Object', $obj['id'] ?? 'Object');
+        $matName = 'mat_' . phpSafeSlug($obj['id'] ?? 'obj', 'obj');
+        $rep = (isset($obj['textureRepeat']) && is_array($obj['textureRepeat']) && count($obj['textureRepeat']) === 2)
+            ? [floatval($obj['textureRepeat'][0]) ?: 1.0, floatval($obj['textureRepeat'][1]) ?: 1.0]
+            : [1.0, 1.0];
+
         $lines[] = "o $name";
         $lines[] = "# ID: " . ($obj['id'] ?? '');
         $lines[] = "# Type: " . ($obj['type'] ?? 'box');
         $lines[] = "# Color: " . ($obj['color'] ?? '#6366f1');
-        $bbox = computePhpBoundingBox($obj);
-        $min = $bbox['min'];
-        $max = $bbox['max'];
-        $corners = [
-            [$min[0], $min[1], $min[2]],
-            [$max[0], $min[1], $min[2]],
-            [$max[0], $max[1], $min[2]],
-            [$min[0], $max[1], $min[2]],
-            [$min[0], $min[1], $max[2]],
-            [$max[0], $min[1], $max[2]],
-            [$max[0], $max[1], $max[2]],
-            [$min[0], $max[1], $max[2]],
-        ];
-        foreach ($corners as $c) {
-            $lines[] = sprintf("v %.4f %.4f %.4f", $c[0], $c[1], $c[2]);
+        $lines[] = "# Roughness: " . floatval($obj['roughness'] ?? 0.3) . ", Metalness: " . floatval($obj['metalness'] ?? 0.2);
+        if (!empty($obj['textureName'])) $lines[] = "# Texture: " . $obj['textureName'];
+        if (!empty($obj['textureDataUrl'])) $lines[] = "# TextureRepeat: [{$rep[0]}, {$rep[1]}]";
+        $lines[] = "usemtl $matName";
+
+        $tris = generatePhpMeshTriangles($obj);
+        $vLines = []; $vtLines = []; $vnLines = []; $fLines = [];
+        $localV = 0;
+
+        foreach ($tris as $tri) {
+            list($p1, $p2, $p3, $uv1, $uv2, $uv3) = $tri;
+            $vLines[] = sprintf("v %.4f %.4f %.4f", $p1[0], $p1[1], $p1[2]);
+            $vLines[] = sprintf("v %.4f %.4f %.4f", $p2[0], $p2[1], $p2[2]);
+            $vLines[] = sprintf("v %.4f %.4f %.4f", $p3[0], $p3[1], $p3[2]);
+
+            $vtLines[] = sprintf("vt %.4f %.4f", $uv1[0] * $rep[0], $uv1[1] * $rep[1]);
+            $vtLines[] = sprintf("vt %.4f %.4f", $uv2[0] * $rep[0], $uv2[1] * $rep[1]);
+            $vtLines[] = sprintf("vt %.4f %.4f", $uv3[0] * $rep[0], $uv3[1] * $rep[1]);
+
+            $ax = $p2[0] - $p1[0]; $ay = $p2[1] - $p1[1]; $az = $p2[2] - $p1[2];
+            $bx = $p3[0] - $p1[0]; $by = $p3[1] - $p1[1]; $bz = $p3[2] - $p1[2];
+            $nx = $ay * $bz - $az * $by;
+            $ny = $az * $bx - $ax * $bz;
+            $nz = $ax * $by - $ay * $bx;
+            $nlen = sqrt($nx*$nx + $ny*$ny + $nz*$nz) ?: 1.0;
+            $vnLines[] = sprintf("vn %.4f %.4f %.4f", $nx / $nlen, $ny / $nlen, $nz / $nlen);
+
+            $i1 = $vOffset + $localV; $i2 = $i1 + 1; $i3 = $i1 + 2;
+            $t1 = $vtOffset + $localV; $t2 = $t1 + 1; $t3 = $t1 + 2;
+            $ni = $vnOffset + intval($localV / 3);
+            $fLines[] = "f {$i1}/{$t1}/{$ni} {$i2}/{$t2}/{$ni} {$i3}/{$t3}/{$ni}";
+            $localV += 3;
         }
-        $faces = [
-            [4,5,6], [4,6,7],
-            [1,0,3], [1,3,2],
-            [3,7,6], [3,6,2],
-            [0,1,5], [0,5,4],
-            [0,4,7], [0,7,3],
-            [5,1,2], [5,2,6]
-        ];
-        foreach ($faces as $f) {
-            $lines[] = "f " . ($vOffset + $f[0]) . " " . ($vOffset + $f[1]) . " " . ($vOffset + $f[2]);
-        }
-        $vOffset += 8;
+
+        $lines = array_merge($lines, $vLines, $vtLines, $vnLines, $fLines);
         $lines[] = "";
+        $vOffset += $localV;
+        $vtOffset += $localV;
+        $vnOffset += count($tris);
     }
     return implode("\n", $lines);
 }
@@ -837,71 +1276,137 @@ function exportPhpSceneToGltf($objects, $groups) {
     $materials = [];
     $accessors = [];
     $bufferViews = [];
+    $images = [];
+    $textures = [];
+    $texMap = [];
     $binData = '';
 
+    $getOrAddTex = function($dataUrl, $texName) use (&$images, &$textures, &$texMap) {
+        $info = phpParseDataUrlMeta($dataUrl);
+        if (!$info) return null;
+        $key = md5($dataUrl);
+        if (isset($texMap[$key])) return $texMap[$key];
+        $imgIdx = count($images);
+        $images[] = [
+            'name' => $texName,
+            'mimeType' => $info['mimeType'],
+            'uri' => $dataUrl
+        ];
+        $texIdx = count($textures);
+        $textures[] = [
+            'name' => $texName,
+            'sampler' => 0,
+            'source' => $imgIdx
+        ];
+        $texMap[$key] = $texIdx;
+        return $texIdx;
+    };
+
     foreach ($objects as $idx => $obj) {
-        $hex = ltrim($obj['color'] ?? '#6366f1', '#');
-        if (strlen($hex) === 3) $hex = $hex[0].$hex[0].$hex[1].$hex[1].$hex[2].$hex[2];
-        $r = (hexdec(substr($hex, 0, 2)) ?: 99) / 255.0;
-        $g = (hexdec(substr($hex, 2, 2)) ?: 102) / 255.0;
-        $b = (hexdec(substr($hex, 4, 2)) ?: 241) / 255.0;
-        $materials[] = [
+        list($r, $g, $b) = phpHexToRgb01($obj['color'] ?? '#6366f1');
+        $rep = (isset($obj['textureRepeat']) && is_array($obj['textureRepeat']) && count($obj['textureRepeat']) === 2)
+            ? [floatval($obj['textureRepeat'][0]) ?: 1.0, floatval($obj['textureRepeat'][1]) ?: 1.0]
+            : [1.0, 1.0];
+
+        $pbr = [
+            'baseColorFactor' => [round($r, 4), round($g, 4), round($b, 4), 1.0],
+            'metallicFactor' => max(0.0, min(1.0, floatval($obj['metalness'] ?? 0.2))),
+            'roughnessFactor' => max(0.0, min(1.0, floatval($obj['roughness'] ?? 0.3)))
+        ];
+        $matExtras = [];
+        if (!empty($obj['textureDataUrl'])) {
+            $tIdx = $getOrAddTex($obj['textureDataUrl'], $obj['textureName'] ?? (($obj['name'] ?? "obj_$idx") . '_albedo'));
+            if ($tIdx !== null) {
+                $pbr['baseColorTexture'] = ['index' => $tIdx, 'texCoord' => 0];
+                if (!empty($obj['textureName'])) $matExtras['textureName'] = $obj['textureName'];
+                $matExtras['textureRepeat'] = $rep;
+            }
+        }
+        if (!empty($obj['bumpMapDataUrl'])) {
+            $bIdx = $getOrAddTex($obj['bumpMapDataUrl'], ($obj['textureName'] ?? ($obj['name'] ?? "obj_$idx")) . '_bump');
+            if ($bIdx !== null) {
+                $matExtras['bumpTextureIndex'] = $bIdx;
+                $matExtras['bumpScale'] = max(0.0, min(1.0, floatval($obj['bumpScale'] ?? 0.05)));
+            }
+        }
+        $matEntry = [
             'name' => 'mat_' . ($obj['name'] ?? $idx),
-            'pbrMetallicRoughness' => [
-                'baseColorFactor' => [round($r, 3), round($g, 3), round($b, 3), 1.0],
-                'metallicFactor' => floatval($obj['metalness'] ?? 0.2),
-                'roughnessFactor' => floatval($obj['roughness'] ?? 0.3)
-            ],
+            'pbrMetallicRoughness' => $pbr,
             'doubleSided' => true
         ];
+        if (!empty($matExtras)) $matEntry['extras'] = $matExtras;
+        $materials[] = $matEntry;
 
-        $bbox = computePhpBoundingBox($obj);
-        $min = $bbox['min'];
-        $max = $bbox['max'];
-        $corners = [
-            [$min[0], $min[1], $min[2]],
-            [$max[0], $min[1], $min[2]],
-            [$max[0], $max[1], $min[2]],
-            [$min[0], $max[1], $min[2]],
-            [$min[0], $min[1], $max[2]],
-            [$max[0], $min[1], $max[2]],
-            [$max[0], $max[1], $max[2]],
-            [$min[0], $max[1], $max[2]],
-        ];
-        $faces = [
-            4,5,6, 4,6,7, 1,0,3, 1,3,2,
-            3,7,6, 3,6,2, 0,1,5, 0,5,4,
-            0,4,7, 0,7,3, 5,1,2, 5,2,6
-        ];
+        $tris = generatePhpMeshTriangles($obj);
+        $vertCount = count($tris) * 3;
+        $useUint32 = $vertCount > 65535;
+        $posBytes = ''; $normBytes = ''; $uvBytes = ''; $indBytes = '';
+        $minX = INF; $minY = INF; $minZ = INF;
+        $maxX = -INF; $maxY = -INF; $maxZ = -INF;
+        $vIdx = 0;
 
-        $posBytes = '';
-        foreach ($corners as $c) {
-            $posBytes .= pack('fff', $c[0], $c[1], $c[2]);
+        foreach ($tris as $tri) {
+            list($p1, $p2, $p3, $uv1, $uv2, $uv3) = $tri;
+            $ax = $p2[0] - $p1[0]; $ay = $p2[1] - $p1[1]; $az = $p2[2] - $p1[2];
+            $bx = $p3[0] - $p1[0]; $by = $p3[1] - $p1[1]; $bz = $p3[2] - $p1[2];
+            $nx = $ay * $bz - $az * $by;
+            $ny = $az * $bx - $ax * $bz;
+            $nz = $ax * $by - $ay * $bx;
+            $nlen = sqrt($nx*$nx + $ny*$ny + $nz*$nz) ?: 1.0;
+            $nx /= $nlen; $ny /= $nlen; $nz /= $nlen;
+
+            $pts = [$p1, $p2, $p3];
+            $uvs = [$uv1, $uv2, $uv3];
+            for ($k = 0; $k < 3; $k++) {
+                $pt = $pts[$k]; $uv = $uvs[$k];
+                $posBytes .= pack('fff', $pt[0], $pt[1], $pt[2]);
+                $normBytes .= pack('fff', $nx, $ny, $nz);
+                // Invert V for glTF top-left origin
+                $uvBytes .= pack('ff', $uv[0] * $rep[0], (1.0 - $uv[1]) * $rep[1]);
+                $indBytes .= $useUint32 ? pack('V', $vIdx) : pack('v', $vIdx);
+                if ($pt[0] < $minX) $minX = $pt[0]; if ($pt[0] > $maxX) $maxX = $pt[0];
+                if ($pt[1] < $minY) $minY = $pt[1]; if ($pt[1] > $maxY) $maxY = $pt[1];
+                if ($pt[2] < $minZ) $minZ = $pt[2]; if ($pt[2] > $maxZ) $maxZ = $pt[2];
+                $vIdx++;
+            }
         }
+        if (!is_finite($minX)) { $minX = $minY = $minZ = 0.0; $maxX = $maxY = $maxZ = 0.0; }
+
         $posOffset = strlen($binData);
         $binData .= $posBytes;
         $posView = count($bufferViews);
         $bufferViews[] = ['buffer' => 0, 'byteOffset' => $posOffset, 'byteLength' => strlen($posBytes), 'target' => 34962];
         $posAcc = count($accessors);
-        $accessors[] = ['bufferView' => $posView, 'byteOffset' => 0, 'componentType' => 5126, 'count' => 8, 'type' => 'VEC3', 'min' => $min, 'max' => $max];
+        $accessors[] = ['bufferView' => $posView, 'byteOffset' => 0, 'componentType' => 5126, 'count' => $vertCount, 'type' => 'VEC3', 'min' => [$minX, $minY, $minZ], 'max' => [$maxX, $maxY, $maxZ]];
 
-        $indBytes = '';
-        foreach ($faces as $fi) {
-            $indBytes .= pack('v', $fi);
-        }
+        $normOffset = strlen($binData);
+        $binData .= $normBytes;
+        $normView = count($bufferViews);
+        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $normOffset, 'byteLength' => strlen($normBytes), 'target' => 34962];
+        $normAcc = count($accessors);
+        $accessors[] = ['bufferView' => $normView, 'byteOffset' => 0, 'componentType' => 5126, 'count' => $vertCount, 'type' => 'VEC3', 'min' => [-1, -1, -1], 'max' => [1, 1, 1]];
+
+        $uvOffset = strlen($binData);
+        $binData .= $uvBytes;
+        $uvView = count($bufferViews);
+        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $uvOffset, 'byteLength' => strlen($uvBytes), 'target' => 34962];
+        $uvAcc = count($accessors);
+        $accessors[] = ['bufferView' => $uvView, 'byteOffset' => 0, 'componentType' => 5126, 'count' => $vertCount, 'type' => 'VEC2'];
+
+        $indByteLen = strlen($indBytes);
         while (strlen($indBytes) % 4 !== 0) $indBytes .= "\0";
         $indOffset = strlen($binData);
         $binData .= $indBytes;
         $indView = count($bufferViews);
-        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $indOffset, 'byteLength' => count($faces) * 2, 'target' => 34963];
+        $bufferViews[] = ['buffer' => 0, 'byteOffset' => $indOffset, 'byteLength' => $indByteLen, 'target' => 34963];
         $indAcc = count($accessors);
-        $accessors[] = ['bufferView' => $indView, 'byteOffset' => 0, 'componentType' => 5123, 'count' => count($faces), 'type' => 'SCALAR', 'min' => [0], 'max' => [7]];
+        $accessors[] = ['bufferView' => $indView, 'byteOffset' => 0, 'componentType' => $useUint32 ? 5125 : 5123, 'count' => $vertCount, 'type' => 'SCALAR', 'min' => [0], 'max' => [max(0, $vertCount - 1)]];
 
         $meshIdx = count($meshes);
         $meshes[] = [
             'name' => $obj['name'] ?? "Mesh_$idx",
             'primitives' => [[
-                'attributes' => ['POSITION' => $posAcc],
+                'attributes' => ['POSITION' => $posAcc, 'NORMAL' => $normAcc, 'TEXCOORD_0' => $uvAcc],
                 'indices' => $indAcc,
                 'material' => $idx,
                 'mode' => 4
@@ -924,7 +1429,7 @@ function exportPhpSceneToGltf($objects, $groups) {
         ];
     }
 
-    return [
+    $gltf = [
         'asset' => ['version' => '2.0', 'generator' => 'MCP 3D Scene Server'],
         'scene' => 0,
         'scenes' => [['name' => 'Scene', 'nodes' => array_keys($nodes)]],
@@ -936,6 +1441,19 @@ function exportPhpSceneToGltf($objects, $groups) {
         'buffers' => [['byteLength' => strlen($binData), 'uri' => 'data:application/octet-stream;base64,' . base64_encode($binData)]],
         'extras' => ['mcpSceneVersion' => '2.0', 'objects' => $objects, 'groups' => $groups]
     ];
+
+    if (!empty($textures)) {
+        $gltf['samplers'] = [[
+            'magFilter' => 9729,
+            'minFilter' => 9987,
+            'wrapS' => 10497,
+            'wrapT' => 10497
+        ]];
+        $gltf['images'] = $images;
+        $gltf['textures'] = $textures;
+    }
+
+    return $gltf;
 }
 
 function importPhpObjToScene($objText) {
@@ -1224,11 +1742,11 @@ $toolsList = [
     ],
     [
         "name" => "export_scene",
-        "description" => "Export the current 3D scene objects to standard Wavefront OBJ (.obj) or glTF 2.0 (.gltf) format. " . $CONVENTIONS_DOC,
+        "description" => "Export the current 3D scene objects with real triangulated geometry, normals, UVs, and textures to Wavefront OBJ (.obj), companion MTL (.mtl), or glTF 2.0 (.gltf with embedded textures). " . $CONVENTIONS_DOC,
         "inputSchema" => [
             "type" => "object",
             "properties" => [
-                "format" => ["type" => "string", "enum" => ["obj", "gltf"], "description" => "Target format: 'obj' or 'gltf'"]
+                "format" => ["type" => "string", "enum" => ["obj", "mtl", "gltf"], "description" => "Target format: 'obj', 'mtl', or 'gltf'"]
             ]
         ]
     ],
@@ -1247,15 +1765,16 @@ $toolsList = [
     ],
     [
         "name" => "import_texture",
-        "description" => "Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts data_url, raw base64, or a public http/https image_url. SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.",
+        "description" => "Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts data_url, raw base64, a same-site relative site_path (e.g. '/imageblocks/gallery/photo.jpg' — reads directly from the website without making an external request), or a public http/https image_url. Same-host image_url values also read directly from disk when available. SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.",
         "inputSchema" => [
             "type" => "object",
             "properties" => [
                 "name" => ["type" => "string", "description" => "Human-readable texture name"],
+                "site_path" => ["type" => "string", "description" => "Relative public path on this same website (e.g. '/imageblocks/gallery/img.jpg'). Reads directly from disk with no external HTTP fetch."],
                 "data_url" => ["type" => "string", "description" => "Data URL (data:image/png;base64,...)"],
                 "base64" => ["type" => "string", "description" => "Raw base64 PNG/JPEG/WebP image bytes"],
                 "mime_type" => ["type" => "string", "enum" => ["image/png", "image/jpeg", "image/webp"]],
-                "image_url" => ["type" => "string", "description" => "Public http:// or https:// image URL"],
+                "image_url" => ["type" => "string", "description" => "Public http:// or https:// image URL (or same-site relative path starting with '/')"],
                 "apply_to" => ["type" => "string", "description" => "Optional object ID or name to apply texture immediately"],
                 "texture_repeat" => ["type" => "array", "items" => ["type" => "number"]],
                 "bump_scale" => ["type" => "number"],
@@ -1891,10 +2410,15 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
         if ($fmt === 'gltf') {
             $gltf = exportPhpSceneToGltf($objects, $groups);
             $str = json_encode($gltf, JSON_PRETTY_PRINT);
-            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to glTF 2.0 (" . count($objects) . " objects):\n\n```json\n" . substr($str, 0, 1500) . "\n```"]]];
+            $texCount = count($gltf['textures'] ?? []);
+            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to glTF 2.0 (" . count($objects) . " objects, $texCount embedded textures, UVs & normals included, " . strlen($str) . " bytes). Download full file via /api/scene/export?format=gltf&download=true\n\n```json\n" . substr($str, 0, 1500) . (strlen($str) > 1500 ? "\n... (truncated)" : "") . "\n```"]]];
+        } elseif ($fmt === 'mtl') {
+            $mtlRes = exportPhpSceneToMtl($objects);
+            return ["content" => [["type" => "text", "text" => "Exported companion Wavefront MTL (" . count($objects) . " materials, " . count($mtlRes['textures']) . " texture maps).\n\n```mtl\n" . $mtlRes['mtl'] . "\n```"]]];
         } else {
             $objStr = exportPhpSceneToObj($objects);
-            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to Wavefront OBJ (" . count($objects) . " objects):\n\n```obj\n" . substr($objStr, 0, 1500) . "\n```"]]];
+            $mtlRes = exportPhpSceneToMtl($objects);
+            return ["content" => [["type" => "text", "text" => "Exported 3D Scene to Wavefront OBJ (" . count($objects) . " objects with real meshes, UVs & normals, " . count($mtlRes['textures']) . " texture maps in scene.mtl, " . strlen($objStr) . " bytes). Download via /api/scene/export?format=obj&download=true and /api/scene/export?format=mtl&download=true\n\n```obj\n" . substr($objStr, 0, 1500) . (strlen($objStr) > 1500 ? "\n... (truncated)" : "") . "\n```"]]];
         }
     }
 
@@ -1952,11 +2476,18 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
     if ($name === 'import_texture') {
         $hasDataUrl = isset($args['data_url']) && is_string($args['data_url']) && trim($args['data_url']) !== '';
         $hasBase64 = isset($args['base64']) && is_string($args['base64']) && trim($args['base64']) !== '';
+        $hasSitePath = isset($args['site_path']) && is_string($args['site_path']) && trim($args['site_path']) !== '';
         $hasUrl = isset($args['image_url']) && is_string($args['image_url']) && trim($args['image_url']) !== '';
 
         if ($hasDataUrl || $hasBase64) {
             $bytes = decodePhpBase64TextureInput($args['data_url'] ?? null, $args['base64'] ?? null, $args['mime_type'] ?? null);
             $tex = storePhpTextureBytes($texturesFile, $bytes, $args['name'] ?? 'Uploaded Texture', 'upload');
+        } elseif ($hasSitePath) {
+            $sp = trim($args['site_path']);
+            $loaded = readSameSitePhpImage($sp, true);
+            $fallback = basename(parse_url($sp, PHP_URL_PATH) ?: '');
+            $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
+            $tex = storePhpTextureBytes($texturesFile, $loaded['bytes'], $args['name'] ?? $fallback, 'upload');
         } elseif ($hasUrl) {
             $fetched = fetchSafePhpRemoteImage(trim($args['image_url']));
             $urlPath = parse_url(trim($args['image_url']), PHP_URL_PATH) ?: '';
@@ -1964,7 +2495,7 @@ function executeToolCall($name, $args, $sceneFile, $groupsFile, $snapshotsFile, 
             $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
             $tex = storePhpTextureBytes($texturesFile, $fetched['bytes'], $args['name'] ?? $fallback, 'url');
         } else {
-            throw new Exception("Missing image source. Provide one of 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
+            throw new Exception("Missing image source. Provide one of 'site_path', 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
         }
 
         $appliedObj = null;
@@ -2178,15 +2709,25 @@ if (preg_match('#/api/scene/export/?$#', $uri)) {
             exit;
         }
         echo json_encode(["success" => true, "format" => "gltf", "data" => $gltf]);
+    } elseif ($fmt === 'mtl') {
+        $mtlRes = exportPhpSceneToMtl($objs);
+        if (($_GET['download'] ?? '') === 'true') {
+            header('Content-Type: text/plain; charset=utf-8');
+            header('Content-Disposition: attachment; filename="scene.mtl"');
+            echo $mtlRes['mtl'];
+            exit;
+        }
+        echo json_encode(["success" => true, "format" => "mtl", "data" => $mtlRes['mtl'], "textures" => $mtlRes['textures']]);
     } else {
         $objStr = exportPhpSceneToObj($objs);
+        $mtlRes = exportPhpSceneToMtl($objs);
         if (($_GET['download'] ?? '') === 'true') {
             header('Content-Type: text/plain; charset=utf-8');
             header('Content-Disposition: attachment; filename="scene.obj"');
             echo $objStr;
             exit;
         }
-        echo json_encode(["success" => true, "format" => "obj", "data" => $objStr]);
+        echo json_encode(["success" => true, "format" => "obj", "data" => $objStr, "mtl" => $mtlRes['mtl'], "textures" => $mtlRes['textures']]);
     }
     exit;
 }
@@ -2250,6 +2791,12 @@ if (preg_match('#/api/textures/upload/?$#', $uri) && $method === 'POST') {
             } elseif (!empty($body['base64']) && is_string($body['base64'])) {
                 $bytes = decodePhpBase64TextureInput(null, $body['base64'], $body['mime_type'] ?? null);
                 $tex = storePhpTextureBytes($texturesFile, $bytes, $body['name'] ?? 'Uploaded Texture', 'upload');
+            } elseif (!empty($body['site_path']) && is_string($body['site_path'])) {
+                $sp = trim($body['site_path']);
+                $loaded = readSameSitePhpImage($sp, true);
+                $fallback = basename(parse_url($sp, PHP_URL_PATH) ?: '');
+                $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
+                $tex = storePhpTextureBytes($texturesFile, $loaded['bytes'], $body['name'] ?? $fallback, 'upload');
             } elseif (!empty($body['image_url']) && is_string($body['image_url'])) {
                 $fetched = fetchSafePhpRemoteImage(trim($body['image_url']));
                 $urlPath = parse_url(trim($body['image_url']), PHP_URL_PATH) ?: '';
@@ -2257,7 +2804,7 @@ if (preg_match('#/api/textures/upload/?$#', $uri) && $method === 'POST') {
                 $fallback = ($fallback && $fallback !== '/') ? preg_replace('/\.[^.]+$/', '', $fallback) : 'Imported Texture';
                 $tex = storePhpTextureBytes($texturesFile, $fetched['bytes'], $body['name'] ?? $fallback, 'url');
             } else {
-                throw new Exception('Provide a PNG, JPEG, or WebP image via multipart file, raw image/* body, or JSON { data_url | base64 | image_url }');
+                throw new Exception('Provide a PNG, JPEG, or WebP image via multipart file, raw image/* body, or JSON { site_path | data_url | base64 | image_url }');
             }
             if ($applyTo === '' && !empty($body['apply_to'])) $applyTo = trim(strval($body['apply_to']));
             $opts = array_merge($opts, $body);

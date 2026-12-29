@@ -73,44 +73,152 @@ function rgb01ToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+function safeSlug(raw: string, fallback = 'item'): string {
+  const s = String(raw || '').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  return s || fallback;
+}
+
+function parseDataUrlMeta(dataUrl?: string): { mimeType: string; ext: string } | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,/i);
+  if (!match) return null;
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const ext = mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png';
+  return { mimeType, ext };
+}
+
+export interface ExportedTextureFile {
+  filename: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
 /**
- * Exports current scene objects to Wavefront OBJ format
+ * Generates companion Wavefront MTL material library with PBR factors and texture maps
  */
-export function exportSceneToObj(objects: Scene3DObject[]): string {
+export function exportSceneToMtl(objects: Scene3DObject[]): {
+  mtl: string;
+  textures: ExportedTextureFile[];
+} {
+  const lines: string[] = [
+    '# Wavefront MTL Material Library',
+    '# Exported by MCP 3D Scene Server',
+    '',
+  ];
+
+  const textures: ExportedTextureFile[] = [];
+  const dataUrlToFilename = new Map<string, string>();
+
+  const registerTexture = (dataUrl: string, baseLabel: string): string | null => {
+    const info = parseDataUrlMeta(dataUrl);
+    if (!info) return null;
+    const existing = dataUrlToFilename.get(dataUrl);
+    if (existing) return existing;
+    const filename = `${safeSlug(baseLabel, 'texture')}_${textures.length + 1}.${info.ext}`;
+    dataUrlToFilename.set(dataUrl, filename);
+    textures.push({ filename, mimeType: info.mimeType, dataUrl });
+    return filename;
+  };
+
+  for (const obj of objects) {
+    const matName = `mat_${safeSlug(obj.id, 'obj')}`;
+    const [r, g, b] = hexToRgb01(obj.color || '#6366f1');
+    const roughness = Math.max(0, Math.min(1, Number(obj.roughness ?? 0.3)));
+    const metalness = Math.max(0, Math.min(1, Number(obj.metalness ?? 0.2)));
+    const ns = Math.round((1 - roughness) * (1 - roughness) * 900) + 1;
+    const spec = Math.round((0.04 + 0.96 * metalness * (1 - roughness * 0.5)) * 1000) / 1000;
+    const [repU, repV] = Array.isArray(obj.textureRepeat) && obj.textureRepeat.length === 2
+      ? [Number(obj.textureRepeat[0]) || 1, Number(obj.textureRepeat[1]) || 1]
+      : [1, 1];
+
+    lines.push(`newmtl ${matName}`);
+    lines.push(`# Object: ${obj.name}`);
+    lines.push(`Ka 0.1000 0.1000 0.1000`);
+    lines.push(`Kd ${r.toFixed(4)} ${g.toFixed(4)} ${b.toFixed(4)}`);
+    lines.push(`Ks ${spec.toFixed(4)} ${spec.toFixed(4)} ${spec.toFixed(4)}`);
+    lines.push(`Ns ${ns}`);
+    lines.push(`Pr ${roughness.toFixed(4)}`);
+    lines.push(`Pm ${metalness.toFixed(4)}`);
+    lines.push(`d 1.0`);
+    lines.push(`illum 2`);
+
+    if (obj.textureDataUrl) {
+      const texFile = registerTexture(obj.textureDataUrl, obj.textureName || `${obj.name}_albedo`);
+      if (texFile) {
+        const scalePrefix = (repU !== 1 || repV !== 1) ? `-s ${repU.toFixed(3)} ${repV.toFixed(3)} 1 ` : '';
+        lines.push(`map_Kd ${scalePrefix}${texFile}`);
+      }
+    }
+    if (obj.bumpMapDataUrl) {
+      const bumpFile = registerTexture(obj.bumpMapDataUrl, `${obj.textureName || obj.name}_bump`);
+      if (bumpFile) {
+        const bumpAmt = Math.max(0, Math.min(1, Number(obj.bumpScale ?? 0.05)));
+        const scalePrefix = (repU !== 1 || repV !== 1) ? `-s ${repU.toFixed(3)} ${repV.toFixed(3)} 1 ` : '';
+        lines.push(`bump -bm ${bumpAmt.toFixed(4)} ${scalePrefix}${bumpFile}`);
+      }
+    }
+
+    lines.push('');
+  }
+
+  return { mtl: lines.join('\n'), textures };
+}
+
+/**
+ * Exports current scene objects to Wavefront OBJ format with UVs, normals, and MTL references
+ */
+export function exportSceneToObj(objects: Scene3DObject[], mtlFilename = 'scene.mtl'): string {
   const lines: string[] = [
     '# Wavefront OBJ File',
     '# Exported by MCP 3D Scene Server',
     `# Object count: ${objects.length}`,
     `# Units: Y-Up, X-Right, Z-Forward`,
+    `mtllib ${mtlFilename}`,
     '',
   ];
 
   let vertexOffset = 1;
+  let uvOffset = 1;
   let normalOffset = 1;
 
   for (const obj of objects) {
-    lines.push(`o ${obj.name.replace(/\s+/g, '_')}`);
+    const matName = `mat_${safeSlug(obj.id, 'obj')}`;
+    const [repU, repV] = Array.isArray(obj.textureRepeat) && obj.textureRepeat.length === 2
+      ? [Number(obj.textureRepeat[0]) || 1, Number(obj.textureRepeat[1]) || 1]
+      : [1, 1];
+
+    lines.push(`o ${safeSlug(obj.name, obj.id)}`);
     lines.push(`# ID: ${obj.id}`);
     lines.push(`# Type: ${obj.type}`);
     lines.push(`# Color: ${obj.color}`);
     lines.push(`# Roughness: ${obj.roughness}, Metalness: ${obj.metalness}`);
-    lines.push(`usemtl mat_${obj.id}`);
+    if (obj.textureName) lines.push(`# Texture: ${obj.textureName}`);
+    if (obj.textureDataUrl) lines.push(`# TextureRepeat: [${repU}, ${repV}]`);
+    lines.push(`usemtl ${matName}`);
 
     const triangles = generateMeshTriangles(obj);
     const vLines: string[] = [];
+    const vtLines: string[] = [];
     const vnLines: string[] = [];
     const fLines: string[] = [];
 
     let localVCount = 0;
 
     for (const tri of triangles) {
-      // Points
       const p1 = tri.p1, p2 = tri.p2, p3 = tri.p3;
+      const uv1 = tri.uv1 || { u: 0, v: 0 };
+      const uv2 = tri.uv2 || { u: 1, v: 0 };
+      const uv3 = tri.uv3 || { u: 0.5, v: 1 };
+
       vLines.push(`v ${p1.x.toFixed(4)} ${p1.y.toFixed(4)} ${p1.z.toFixed(4)}`);
       vLines.push(`v ${p2.x.toFixed(4)} ${p2.y.toFixed(4)} ${p2.z.toFixed(4)}`);
       vLines.push(`v ${p3.x.toFixed(4)} ${p3.y.toFixed(4)} ${p3.z.toFixed(4)}`);
 
-      // Surface normal
+      vtLines.push(`vt ${(uv1.u * repU).toFixed(4)} ${(uv1.v * repV).toFixed(4)}`);
+      vtLines.push(`vt ${(uv2.u * repU).toFixed(4)} ${(uv2.v * repV).toFixed(4)}`);
+      vtLines.push(`vt ${(uv3.u * repU).toFixed(4)} ${(uv3.v * repV).toFixed(4)}`);
+
       const ax = p2.x - p1.x, ay = p2.y - p1.y, az = p2.z - p1.z;
       const bx = p3.x - p1.x, by = p3.y - p1.y, bz = p3.z - p1.z;
       let nx = ay * bz - az * by;
@@ -124,18 +232,23 @@ export function exportSceneToObj(objects: Scene3DObject[]): string {
       const i1 = vertexOffset + localVCount;
       const i2 = vertexOffset + localVCount + 1;
       const i3 = vertexOffset + localVCount + 2;
+      const t1 = uvOffset + localVCount;
+      const t2 = uvOffset + localVCount + 1;
+      const t3 = uvOffset + localVCount + 2;
       const normIdx = normalOffset + Math.floor(localVCount / 3);
 
-      fLines.push(`f ${i1}//${normIdx} ${i2}//${normIdx} ${i3}//${normIdx}`);
+      fLines.push(`f ${i1}/${t1}/${normIdx} ${i2}/${t2}/${normIdx} ${i3}/${t3}/${normIdx}`);
       localVCount += 3;
     }
 
     lines.push(...vLines);
+    lines.push(...vtLines);
     lines.push(...vnLines);
     lines.push(...fLines);
     lines.push('');
 
     vertexOffset += localVCount;
+    uvOffset += localVCount;
     normalOffset += triangles.length;
   }
 
@@ -143,7 +256,7 @@ export function exportSceneToObj(objects: Scene3DObject[]): string {
 }
 
 /**
- * Exports current scene objects to glTF 2.0 JSON format
+ * Exports current scene objects to glTF 2.0 JSON format with real meshes, UVs, normals, and embedded textures
  */
 export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[] = []): object {
   const nodes: any[] = [];
@@ -152,13 +265,37 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
   const accessors: any[] = [];
   const bufferViews: any[] = [];
   const buffers: any[] = [];
+  const images: any[] = [];
+  const textures: any[] = [];
+  const dataUrlToTexIndex = new Map<string, number>();
+
+  const getOrAddTexture = (dataUrl: string, texName: string): number | null => {
+    const info = parseDataUrlMeta(dataUrl);
+    if (!info) return null;
+    const existing = dataUrlToTexIndex.get(dataUrl);
+    if (existing !== undefined) return existing;
+
+    const imageIdx = images.length;
+    images.push({
+      name: texName,
+      mimeType: info.mimeType,
+      uri: dataUrl,
+    });
+    const texIdx = textures.length;
+    textures.push({
+      name: texName,
+      sampler: 0,
+      source: imageIdx,
+    });
+    dataUrlToTexIndex.set(dataUrl, texIdx);
+    return texIdx;
+  };
 
   // Binary buffer aggregation
   const bufferParts: Buffer[] = [];
   let currentByteOffset = 0;
 
   function appendBufferData(data: Buffer): { byteOffset: number; byteLength: number } {
-    // Pad to 4-byte boundary
     const padding = (4 - (data.length % 4)) % 4;
     const padded = padding > 0 ? Buffer.concat([data, Buffer.alloc(padding)]) : data;
     const offset = currentByteOffset;
@@ -168,28 +305,60 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
   }
 
   objects.forEach((obj, idx) => {
-    const rgb = hexToRgb01(obj.color);
-    materials.push({
+    const rgb = hexToRgb01(obj.color || '#6366f1');
+    const [repU, repV] = Array.isArray(obj.textureRepeat) && obj.textureRepeat.length === 2
+      ? [Number(obj.textureRepeat[0]) || 1, Number(obj.textureRepeat[1]) || 1]
+      : [1, 1];
+
+    const pbr: any = {
+      baseColorFactor: [rgb[0], rgb[1], rgb[2], 1.0],
+      metallicFactor: Math.max(0, Math.min(1, Number(obj.metalness ?? 0.2))),
+      roughnessFactor: Math.max(0, Math.min(1, Number(obj.roughness ?? 0.3))),
+    };
+
+    const matExtras: any = {};
+    if (obj.textureDataUrl) {
+      const texIdx = getOrAddTexture(obj.textureDataUrl, obj.textureName || `${obj.name}_albedo`);
+      if (texIdx !== null) {
+        pbr.baseColorTexture = { index: texIdx, texCoord: 0 };
+        matExtras.textureName = obj.textureName || undefined;
+        matExtras.textureRepeat = [repU, repV];
+      }
+    }
+    if (obj.bumpMapDataUrl) {
+      const bumpIdx = getOrAddTexture(obj.bumpMapDataUrl, `${obj.textureName || obj.name}_bump`);
+      if (bumpIdx !== null) {
+        matExtras.bumpTextureIndex = bumpIdx;
+        matExtras.bumpScale = Math.max(0, Math.min(1, Number(obj.bumpScale ?? 0.05)));
+      }
+    }
+
+    const materialEntry: any = {
       name: `mat_${obj.name}`,
-      pbrMetallicRoughness: {
-        baseColorFactor: [rgb[0], rgb[1], rgb[2], 1.0],
-        metallicFactor: obj.metalness ?? 0.2,
-        roughnessFactor: obj.roughness ?? 0.3,
-      },
+      pbrMetallicRoughness: pbr,
       doubleSided: true,
-    });
+    };
+    if (Object.keys(matExtras).length > 0) materialEntry.extras = matExtras;
+    materials.push(materialEntry);
 
     const triangles = generateMeshTriangles(obj);
     const vertCount = triangles.length * 3;
     const positions = new Float32Array(vertCount * 3);
     const normals = new Float32Array(vertCount * 3);
-    const indices = new Uint16Array(vertCount);
+    const uvs = new Float32Array(vertCount * 2);
+    const useUint32 = vertCount > 65535;
+    const indices = useUint32 ? new Uint32Array(vertCount) : new Uint16Array(vertCount);
 
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
 
     triangles.forEach((tri, tIdx) => {
       const pts = [tri.p1, tri.p2, tri.p3];
+      const triUvs = [
+        tri.uv1 || { u: 0, v: 0 },
+        tri.uv2 || { u: 1, v: 0 },
+        tri.uv3 || { u: 0.5, v: 1 },
+      ];
       const ax = tri.p2.x - tri.p1.x, ay = tri.p2.y - tri.p1.y, az = tri.p2.z - tri.p1.z;
       const bx = tri.p3.x - tri.p1.x, by = tri.p3.y - tri.p1.y, bz = tri.p3.z - tri.p1.z;
       let nx = ay * bz - az * by;
@@ -201,6 +370,7 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       for (let p = 0; p < 3; p++) {
         const vIdx = tIdx * 3 + p;
         const pt = pts[p];
+        const uv = triUvs[p];
 
         positions[vIdx * 3] = pt.x;
         positions[vIdx * 3 + 1] = pt.y;
@@ -210,6 +380,10 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
         normals[vIdx * 3 + 1] = ny;
         normals[vIdx * 3 + 2] = nz;
 
+        // glTF UV origin is top-left, so invert V relative to bottom-left OBJ UVs
+        uvs[vIdx * 2] = uv.u * repU;
+        uvs[vIdx * 2 + 1] = (1 - uv.v) * repV;
+
         indices[vIdx] = vIdx;
 
         if (pt.x < minX) minX = pt.x; if (pt.x > maxX) maxX = pt.x;
@@ -217,6 +391,8 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
         if (pt.z < minZ) minZ = pt.z; if (pt.z > maxZ) maxZ = pt.z;
       }
     });
+
+    if (!Number.isFinite(minX)) { minX = minY = minZ = 0; maxX = maxY = maxZ = 0; }
 
     // 1. Position BufferView & Accessor
     const posBuf = Buffer.from(positions.buffer);
@@ -226,14 +402,13 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       buffer: 0,
       byteOffset: posLocation.byteOffset,
       byteLength: posLocation.byteLength,
-      target: 34962, // ARRAY_BUFFER
+      target: 34962,
     });
-
     const posAccessorIdx = accessors.length;
     accessors.push({
       bufferView: posViewIdx,
       byteOffset: 0,
-      componentType: 5126, // FLOAT
+      componentType: 5126,
       count: vertCount,
       type: 'VEC3',
       min: [minX, minY, minZ],
@@ -250,7 +425,6 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       byteLength: normLocation.byteLength,
       target: 34962,
     });
-
     const normAccessorIdx = accessors.length;
     accessors.push({
       bufferView: normViewIdx,
@@ -262,7 +436,26 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       max: [1, 1, 1],
     });
 
-    // 3. Index BufferView & Accessor
+    // 3. UV (TEXCOORD_0) BufferView & Accessor
+    const uvBuf = Buffer.from(uvs.buffer);
+    const uvLocation = appendBufferData(uvBuf);
+    const uvViewIdx = bufferViews.length;
+    bufferViews.push({
+      buffer: 0,
+      byteOffset: uvLocation.byteOffset,
+      byteLength: uvLocation.byteLength,
+      target: 34962,
+    });
+    const uvAccessorIdx = accessors.length;
+    accessors.push({
+      bufferView: uvViewIdx,
+      byteOffset: 0,
+      componentType: 5126,
+      count: vertCount,
+      type: 'VEC2',
+    });
+
+    // 4. Index BufferView & Accessor
     const indBuf = Buffer.from(indices.buffer);
     const indLocation = appendBufferData(indBuf);
     const indViewIdx = bufferViews.length;
@@ -270,18 +463,17 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       buffer: 0,
       byteOffset: indLocation.byteOffset,
       byteLength: indLocation.byteLength,
-      target: 34963, // ELEMENT_ARRAY_BUFFER
+      target: 34963,
     });
-
     const indAccessorIdx = accessors.length;
     accessors.push({
       bufferView: indViewIdx,
       byteOffset: 0,
-      componentType: 5123, // UNSIGNED_SHORT
+      componentType: useUint32 ? 5125 : 5123,
       count: vertCount,
       type: 'SCALAR',
       min: [0],
-      max: [vertCount - 1],
+      max: [Math.max(0, vertCount - 1)],
     });
 
     const meshIdx = meshes.length;
@@ -292,10 +484,11 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
           attributes: {
             POSITION: posAccessorIdx,
             NORMAL: normAccessorIdx,
+            TEXCOORD_0: uvAccessorIdx,
           },
           indices: indAccessorIdx,
           material: idx,
-          mode: 4, // TRIANGLES
+          mode: 4,
         },
       ],
     });
@@ -323,7 +516,7 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
     uri: base64Uri,
   });
 
-  return {
+  const gltf: any = {
     asset: {
       version: '2.0',
       generator: 'MCP 3D Scene Server',
@@ -347,6 +540,21 @@ export function exportSceneToGltf(objects: Scene3DObject[], groups: SceneGroup[]
       groups,
     },
   };
+
+  if (textures.length > 0) {
+    gltf.samplers = [
+      {
+        magFilter: 9729, // LINEAR
+        minFilter: 9987, // LINEAR_MIPMAP_LINEAR
+        wrapS: 10497, // REPEAT
+        wrapT: 10497, // REPEAT
+      },
+    ];
+    gltf.images = images;
+    gltf.textures = textures;
+  }
+
+  return gltf;
 }
 
 /**

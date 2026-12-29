@@ -516,28 +516,46 @@ export default function App() {
     }
   };
 
-  // Export scene as OBJ or glTF
+  // Export scene as OBJ (+ companion MTL & textures) or glTF (with embedded textures)
   const handleExportScene = async (format: 'obj' | 'gltf') => {
+    const triggerDownload = (href: string, filename: string, revokeAfter = false) => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (revokeAfter) {
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+      }
+    };
+
     try {
       const res = await fetch(`${currentPathPrefix}/api/scene/export?format=${format}`);
       const json = await res.json();
       if (!json.success) return;
 
-      const textContent = format === 'gltf'
-        ? JSON.stringify(json.data, null, 2)
-        : String(json.data);
+      if (format === 'gltf') {
+        const textContent = JSON.stringify(json.data, null, 2);
+        const blob = new Blob([textContent], { type: 'model/gltf+json' });
+        triggerDownload(URL.createObjectURL(blob), `scene_${new Date().toISOString().slice(0, 10)}.gltf`, true);
+      } else {
+        const objBlob = new Blob([String(json.data)], { type: 'text/plain;charset=utf-8' });
+        triggerDownload(URL.createObjectURL(objBlob), 'scene.obj', true);
 
-      const blob = new Blob([textContent], {
-        type: format === 'gltf' ? 'model/gltf+json' : 'text/plain;charset=utf-8',
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `scene_${new Date().toISOString().slice(0, 10)}.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+        if (typeof json.mtl === 'string' && json.mtl.trim()) {
+          const mtlBlob = new Blob([json.mtl], { type: 'text/plain;charset=utf-8' });
+          setTimeout(() => triggerDownload(URL.createObjectURL(mtlBlob), 'scene.mtl', true), 150);
+        }
+
+        if (Array.isArray(json.textures)) {
+          json.textures.forEach((tex: any, idx: number) => {
+            if (tex?.filename && typeof tex?.dataUrl === 'string' && tex.dataUrl.startsWith('data:image/')) {
+              setTimeout(() => triggerDownload(tex.dataUrl, tex.filename, false), 300 + idx * 180);
+            }
+          });
+        }
+      }
     } catch (err) {
       console.error('Export failed', err);
     }

@@ -24,6 +24,7 @@ import {
 import { renderSceneToPng } from './src/utils/softwareRenderer.ts';
 import {
   exportSceneToObj,
+  exportSceneToMtl,
   exportSceneToGltf,
   importObjToScene,
   importGltfToScene,
@@ -807,14 +808,14 @@ async function createServer() {
     },
     {
       name: "export_scene",
-      description: `Export the current 3D scene objects to standard Wavefront OBJ (.obj) or glTF 2.0 (.gltf) format. Returns vertices, faces, groups, and PBR materials. ${CONVENTIONS_DOC}`,
+      description: `Export the current 3D scene objects with real triangulated meshes, normals, UVs, and textures to Wavefront OBJ (.obj), companion MTL (.mtl), or glTF 2.0 (.gltf with embedded textures). ${CONVENTIONS_DOC}`,
       inputSchema: {
         type: "object",
         properties: {
           format: {
             type: "string",
-            enum: ["obj", "gltf"],
-            description: "Target format: 'obj' for Wavefront OBJ or 'gltf' for glTF 2.0 JSON (default: 'obj')",
+            enum: ["obj", "mtl", "gltf"],
+            description: "Target format: 'obj', 'mtl', or 'gltf' (default: 'obj')",
           },
         },
       },
@@ -844,13 +845,17 @@ async function createServer() {
     },
     {
       name: "import_texture",
-      description: `Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts a base64 data URL (data_url), raw base64 string (base64), or a public http/https image URL (image_url). SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.`,
+      description: `Upload or import a texture image (PNG, JPEG, or WebP, max 5 MB) into the server texture library and optionally apply it directly to a 3D object. Accepts a base64 data URL (data_url), raw base64 string (base64), a same-site relative site_path (e.g. '/imageblocks/gallery/photo.jpg' on PHP/Apache hosting — reads directly from disk without an external fetch), or a public http/https image URL (image_url). SVG/HTML and private/local URLs are rejected. For raw binary or multipart file uploads, POST directly to /api/textures/upload.`,
       inputSchema: {
         type: "object",
         properties: {
           name: {
             type: "string",
             description: "Human-readable texture name (e.g. 'Brick Wall', 'Wood Grain')",
+          },
+          site_path: {
+            type: "string",
+            description: "Relative public path on this same website (e.g. '/imageblocks/gallery/img.jpg'). Reads directly from disk on the deployed PHP host with no external HTTP fetch.",
           },
           data_url: {
             type: "string",
@@ -867,7 +872,7 @@ async function createServer() {
           },
           image_url: {
             type: "string",
-            description: "Public http:// or https:// URL pointing to a PNG, JPEG, or WebP image (alternative to data_url/base64)",
+            description: "Public http:// or https:// URL pointing to a PNG, JPEG, or WebP image (alternative to data_url/base64/site_path)",
           },
           apply_to: {
             type: "string",
@@ -1454,23 +1459,35 @@ async function createServer() {
     if (name === "export_scene") {
       const fmt = String(args?.format || 'obj').toLowerCase();
       if (fmt === 'gltf') {
-        const gltf = exportSceneToGltf(sceneObjects, sceneGroups);
+        const gltf = exportSceneToGltf(sceneObjects, sceneGroups) as any;
         const gltfStr = JSON.stringify(gltf, null, 2);
+        const texCount = Array.isArray(gltf.textures) ? gltf.textures.length : 0;
         return {
           content: [
             {
               type: "text",
-              text: `Exported 3D Scene to glTF 2.0 (${sceneObjects.length} objects, ${gltfStr.length} characters):\n\n\`\`\`json\n${gltfStr.substring(0, 1500)}${gltfStr.length > 1500 ? '\n... (truncated for chat; download full glTF via UI or /api/scene/export?format=gltf)' : ''}\n\`\`\``,
+              text: `Exported 3D Scene to glTF 2.0 (${sceneObjects.length} objects, ${texCount} embedded textures, UVs & normals included, ${gltfStr.length} bytes):\n\n\`\`\`json\n${gltfStr.substring(0, 1500)}${gltfStr.length > 1500 ? '\n... (truncated for chat; download full glTF via UI or /api/scene/export?format=gltf&download=true)' : ''}\n\`\`\``,
+            },
+          ],
+        };
+      } else if (fmt === 'mtl') {
+        const { mtl, textures } = exportSceneToMtl(sceneObjects);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Exported companion Wavefront MTL (${sceneObjects.length} materials, ${textures.length} texture maps):\n\n\`\`\`mtl\n${mtl}\n\`\`\``,
             },
           ],
         };
       } else {
         const objText = exportSceneToObj(sceneObjects);
+        const { textures } = exportSceneToMtl(sceneObjects);
         return {
           content: [
             {
               type: "text",
-              text: `Exported 3D Scene to Wavefront OBJ (${sceneObjects.length} objects, ${objText.length} characters):\n\n\`\`\`obj\n${objText.substring(0, 1500)}${objText.length > 1500 ? '\n... (truncated for chat; download full OBJ via UI or /api/scene/export?format=obj)' : ''}\n\`\`\``,
+              text: `Exported 3D Scene to Wavefront OBJ (${sceneObjects.length} objects with real meshes, UVs & normals, ${textures.length} texture maps in scene.mtl, ${objText.length} bytes). Download via UI or /api/scene/export?format=obj&download=true and /api/scene/export?format=mtl&download=true\n\n\`\`\`obj\n${objText.substring(0, 1500)}${objText.length > 1500 ? '\n... (truncated for chat)' : ''}\n\`\`\``,
             },
           ],
         };
@@ -1523,12 +1540,15 @@ async function createServer() {
     if (name === "import_texture") {
       const hasDataUrl = typeof args?.data_url === 'string' && args.data_url.trim().length > 0;
       const hasBase64 = typeof args?.base64 === 'string' && args.base64.trim().length > 0;
+      const hasSitePath = typeof args?.site_path === 'string' && args.site_path.trim().length > 0;
       const hasUrl = typeof args?.image_url === 'string' && args.image_url.trim().length > 0;
 
       let tex: UploadedTexture;
       if (hasDataUrl || hasBase64) {
         const buf = decodeBase64TextureInput(args?.data_url, args?.base64, args?.mime_type);
         tex = storeTextureBuffer(buf, String(args?.name || 'Uploaded Texture'), 'upload');
+      } else if (hasSitePath) {
+        throw new Error("site_path reads local files from the deployed PHP web host's document root. On the Node dev server, pass image_url, data_url, base64, or POST to /api/textures/upload.");
       } else if (hasUrl) {
         const fetched = await fetchSafeRemoteImage(args.image_url.trim());
         let fallbackName = 'Imported Texture';
@@ -1539,7 +1559,7 @@ async function createServer() {
         } catch { /* ignore */ }
         tex = storeTextureBuffer(fetched.buffer, String(args?.name || fallbackName), 'url');
       } else {
-        throw new Error("Missing image source. Provide one of 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
+        throw new Error("Missing image source. Provide one of 'site_path', 'data_url', 'base64', or 'image_url' (or POST binary/multipart to /api/textures/upload).");
       }
 
       let appliedObj: Scene3DObject | null = null;
@@ -1879,14 +1899,23 @@ async function createServer() {
           return res.send(JSON.stringify(gltf, null, 2));
         }
         res.json({ success: true, format: 'gltf', data: gltf });
+      } else if (fmt === 'mtl') {
+        const { mtl, textures } = exportSceneToMtl(sceneObjects);
+        if (req.query.download === 'true') {
+          res.setHeader('Content-Disposition', 'attachment; filename="scene.mtl"');
+          res.setHeader('Content-Type', 'text/plain');
+          return res.send(mtl);
+        }
+        res.json({ success: true, format: 'mtl', data: mtl, textures });
       } else {
         const objText = exportSceneToObj(sceneObjects);
+        const { mtl, textures } = exportSceneToMtl(sceneObjects);
         if (req.query.download === 'true') {
           res.setHeader('Content-Disposition', 'attachment; filename="scene.obj"');
           res.setHeader('Content-Type', 'text/plain');
           return res.send(objText);
         }
-        res.json({ success: true, format: 'obj', data: objText });
+        res.json({ success: true, format: 'obj', data: objText, mtl, textures });
       }
     } catch (err: any) {
       res.status(500).json({ error: err.message });

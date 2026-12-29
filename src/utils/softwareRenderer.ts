@@ -67,11 +67,15 @@ function encodePng(width: number, height: number, pixels: Uint8Array): Buffer {
   ]);
 }
 
+interface Vec2 { u: number; v: number }
 interface Vec3 { x: number; y: number; z: number }
 interface Triangle3D {
   p1: Vec3;
   p2: Vec3;
   p3: Vec3;
+  uv1?: Vec2;
+  uv2?: Vec2;
+  uv3?: Vec2;
   color: [number, number, number];
   wireframe: boolean;
   depth: number;
@@ -133,7 +137,12 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     return { x: x3 + px, y: y3 + py, z: z3 + pz };
   }
 
-  const rawTriangles: { p1: Vec3; p2: Vec3; p3: Vec3 }[] = [];
+  const rawTriangles: { p1: Vec3; p2: Vec3; p3: Vec3; uv1?: Vec2; uv2?: Vec2; uv3?: Vec2 }[] = [];
+
+  const uv00: Vec2 = { u: 0, v: 0 };
+  const uv10: Vec2 = { u: 1, v: 0 };
+  const uv11: Vec2 = { u: 1, v: 1 };
+  const uv01: Vec2 = { u: 0, v: 1 };
 
   if (obj.type === 'box') {
     const s = 0.5;
@@ -141,14 +150,14 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       transform(-s, -s, -s), transform(s, -s, -s), transform(s, s, -s), transform(-s, s, -s),
       transform(-s, -s, s), transform(s, -s, s), transform(s, s, s), transform(-s, s, s),
     ];
-    // Front (+Z), Back (-Z), Top (+Y), Bottom (-Y), Left (-X), Right (+X) - outward CCW
+    // Front (+Z), Back (-Z), Top (+Y), Bottom (-Y), Left (-X), Right (+X) - outward CCW with per-face [0..1] UVs
     rawTriangles.push(
-      { p1: v[4], p2: v[5], p3: v[6] }, { p1: v[4], p2: v[6], p3: v[7] },
-      { p1: v[1], p2: v[0], p3: v[3] }, { p1: v[1], p2: v[3], p3: v[2] },
-      { p1: v[3], p2: v[7], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[2] },
-      { p1: v[0], p2: v[1], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[4] },
-      { p1: v[0], p2: v[4], p3: v[7] }, { p1: v[0], p2: v[7], p3: v[3] },
-      { p1: v[5], p2: v[1], p3: v[2] }, { p1: v[5], p2: v[2], p3: v[6] },
+      { p1: v[4], p2: v[5], p3: v[6], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[4], p2: v[6], p3: v[7], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[1], p2: v[0], p3: v[3], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[1], p2: v[3], p3: v[2], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[3], p2: v[7], p3: v[6], uv1: uv01, uv2: uv00, uv3: uv10 }, { p1: v[3], p2: v[6], p3: v[2], uv1: uv01, uv2: uv10, uv3: uv11 },
+      { p1: v[0], p2: v[1], p3: v[5], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[0], p2: v[5], p3: v[4], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[0], p2: v[4], p3: v[7], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[0], p2: v[7], p3: v[3], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[5], p2: v[1], p3: v[2], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[5], p2: v[2], p3: v[6], uv1: uv00, uv2: uv11, uv3: uv01 },
     );
   } else if (obj.type === 'pyramid') {
     const s = 0.6;
@@ -158,13 +167,14 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     const b1 = transform(s, -h, -s);
     const b2 = transform(s, -h, s);
     const b3 = transform(-s, -h, s);
+    const uvTip: Vec2 = { u: 0.5, v: 1 };
     rawTriangles.push(
-      { p1: b0, p2: b3, p3: tip },
-      { p1: b3, p2: b2, p3: tip },
-      { p1: b2, p2: b1, p3: tip },
-      { p1: b1, p2: b0, p3: tip },
-      { p1: b0, p2: b1, p3: b2 },
-      { p1: b0, p2: b2, p3: b3 },
+      { p1: b0, p2: b3, p3: tip, uv1: uv00, uv2: uv10, uv3: uvTip },
+      { p1: b3, p2: b2, p3: tip, uv1: uv00, uv2: uv10, uv3: uvTip },
+      { p1: b2, p2: b1, p3: tip, uv1: uv00, uv2: uv10, uv3: uvTip },
+      { p1: b1, p2: b0, p3: tip, uv1: uv00, uv2: uv10, uv3: uvTip },
+      { p1: b0, p2: b1, p3: b2, uv1: uv00, uv2: uv10, uv3: uv11 },
+      { p1: b0, p2: b2, p3: b3, uv1: uv00, uv2: uv11, uv3: uv01 },
     );
   } else if (obj.type === 'plane') {
     const s = 0.8;
@@ -173,17 +183,19 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
     const v2 = transform(s, 0, s);
     const v3 = transform(-s, 0, s);
     rawTriangles.push(
-      { p1: v0, p2: v3, p3: v2 },
-      { p1: v0, p2: v2, p3: v1 },
+      { p1: v0, p2: v3, p3: v2, uv1: uv01, uv2: uv00, uv3: uv10 },
+      { p1: v0, p2: v2, p3: v1, uv1: uv01, uv2: uv10, uv3: uv11 },
     );
   } else if (obj.type === 'sphere') {
-    const rings = 10;
-    const segments = 14;
+    const rings = 12;
+    const segments = 18;
     const r = 0.75;
     const grid: Vec3[][] = [];
+    const uvGrid: Vec2[][] = [];
     for (let i = 0; i <= rings; i++) {
       const phi = (i * Math.PI) / rings;
       grid[i] = [];
+      uvGrid[i] = [];
       for (let j = 0; j <= segments; j++) {
         const theta = (j * 2 * Math.PI) / segments;
         grid[i][j] = transform(
@@ -191,77 +203,132 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
           r * Math.cos(phi),
           r * Math.sin(phi) * Math.sin(theta)
         );
+        uvGrid[i][j] = { u: j / segments, v: 1 - i / rings };
       }
     }
     for (let i = 0; i < rings; i++) {
       for (let j = 0; j < segments; j++) {
         rawTriangles.push(
-          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i + 1][j] },
-          { p1: grid[i][j], p2: grid[i][j + 1], p3: grid[i + 1][j + 1] }
+          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i + 1][j], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j + 1], uv3: uvGrid[i + 1][j] },
+          { p1: grid[i][j], p2: grid[i][j + 1], p3: grid[i + 1][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i][j + 1], uv3: uvGrid[i + 1][j + 1] }
         );
       }
     }
-  } else if (obj.type === 'capsule' || obj.type === 'cylinder') {
-    const segments = 12;
-    const r = obj.type === 'capsule' ? 0.4 : 0.6;
-    const halfH = obj.type === 'capsule' ? 0.4 : 0.6;
-    const topCap = transform(0, halfH + (obj.type === 'capsule' ? r : 0), 0);
-    const botCap = transform(0, -halfH - (obj.type === 'capsule' ? r : 0), 0);
+  } else if (obj.type === 'capsule') {
+    const segments = 16;
+    const capRings = 5;
+    const r = 0.4;
+    const halfH = 0.4;
+    // Build latitude rings from top pole (+Y) to bottom pole (-Y)
+    const profile: { y: number; rad: number; v: number }[] = [];
+    for (let i = 0; i <= capRings; i++) {
+      const phi = (i / capRings) * (Math.PI / 2); // 0 = top pole, pi/2 = top equator
+      const y = halfH + r * Math.cos(phi);
+      const rad = r * Math.sin(phi);
+      profile.push({ y, rad, v: (y + halfH + r) / (2 * (halfH + r)) });
+    }
+    for (let i = 0; i <= capRings; i++) {
+      const phi = Math.PI / 2 + (i / capRings) * (Math.PI / 2); // pi/2 = bot equator, pi = bot pole
+      const y = -halfH + r * Math.cos(phi);
+      const rad = r * Math.sin(phi);
+      profile.push({ y, rad, v: (y + halfH + r) / (2 * (halfH + r)) });
+    }
+    const grid: Vec3[][] = [];
+    const uvGrid: Vec2[][] = [];
+    for (let i = 0; i < profile.length; i++) {
+      const p = profile[i];
+      grid[i] = [];
+      uvGrid[i] = [];
+      for (let j = 0; j <= segments; j++) {
+        const th = (j * 2 * Math.PI) / segments;
+        grid[i][j] = transform(p.rad * Math.cos(th), p.y, p.rad * Math.sin(th));
+        uvGrid[i][j] = { u: j / segments, v: p.v };
+      }
+    }
+    for (let i = 0; i < profile.length - 1; i++) {
+      for (let j = 0; j < segments; j++) {
+        rawTriangles.push(
+          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i + 1][j], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j + 1], uv3: uvGrid[i + 1][j] },
+          { p1: grid[i][j], p2: grid[i][j + 1], p3: grid[i + 1][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i][j + 1], uv3: uvGrid[i + 1][j + 1] }
+        );
+      }
+    }
+  } else if (obj.type === 'cylinder') {
+    const segments = 16;
+    const r = 0.6;
+    const halfH = 0.6;
+    const topCap = transform(0, halfH, 0);
+    const botCap = transform(0, -halfH, 0);
+    const uvCenter: Vec2 = { u: 0.5, v: 0.5 };
 
     const topRing: Vec3[] = [];
     const botRing: Vec3[] = [];
+    const capUv: Vec2[] = [];
     for (let j = 0; j <= segments; j++) {
       const th = (j * 2 * Math.PI) / segments;
-      topRing[j] = transform(r * Math.cos(th), halfH, r * Math.sin(th));
-      botRing[j] = transform(r * Math.cos(th), -halfH, r * Math.sin(th));
+      const c = Math.cos(th), s = Math.sin(th);
+      topRing[j] = transform(r * c, halfH, r * s);
+      botRing[j] = transform(r * c, -halfH, r * s);
+      capUv[j] = { u: 0.5 + 0.5 * c, v: 0.5 + 0.5 * s };
     }
     for (let j = 0; j < segments; j++) {
+      const u0 = j / segments;
+      const u1 = (j + 1) / segments;
       rawTriangles.push(
-        { p1: topRing[j], p2: botRing[j + 1], p3: botRing[j] },
-        { p1: topRing[j], p2: topRing[j + 1], p3: botRing[j + 1] },
-        { p1: topCap, p2: topRing[j + 1], p3: topRing[j] },
-        { p1: botCap, p2: botRing[j], p3: botRing[j + 1] }
+        { p1: topRing[j], p2: botRing[j + 1], p3: botRing[j], uv1: { u: u0, v: 1 }, uv2: { u: u1, v: 0 }, uv3: { u: u0, v: 0 } },
+        { p1: topRing[j], p2: topRing[j + 1], p3: botRing[j + 1], uv1: { u: u0, v: 1 }, uv2: { u: u1, v: 1 }, uv3: { u: u1, v: 0 } },
+        { p1: topCap, p2: topRing[j + 1], p3: topRing[j], uv1: uvCenter, uv2: capUv[j + 1], uv3: capUv[j] },
+        { p1: botCap, p2: botRing[j], p3: botRing[j + 1], uv1: uvCenter, uv2: capUv[j], uv3: capUv[j + 1] }
       );
     }
   } else if (obj.type === 'cone') {
-    const segments = 14;
+    const segments = 18;
     const r = 0.7;
     const h = 0.7;
     const tip = transform(0, h, 0);
     const botCenter = transform(0, -h, 0);
+    const uvCenter: Vec2 = { u: 0.5, v: 0.5 };
     const ring: Vec3[] = [];
+    const capUv: Vec2[] = [];
     for (let j = 0; j <= segments; j++) {
       const th = (j * 2 * Math.PI) / segments;
-      ring[j] = transform(r * Math.cos(th), -h, r * Math.sin(th));
+      const c = Math.cos(th), s = Math.sin(th);
+      ring[j] = transform(r * c, -h, r * s);
+      capUv[j] = { u: 0.5 + 0.5 * c, v: 0.5 + 0.5 * s };
     }
     for (let j = 0; j < segments; j++) {
+      const u0 = j / segments;
+      const u1 = (j + 1) / segments;
       rawTriangles.push(
-        { p1: tip, p2: ring[j + 1], p3: ring[j] },
-        { p1: botCenter, p2: ring[j], p3: ring[j + 1] }
+        { p1: tip, p2: ring[j + 1], p3: ring[j], uv1: { u: (u0 + u1) / 2, v: 1 }, uv2: { u: u1, v: 0 }, uv3: { u: u0, v: 0 } },
+        { p1: botCenter, p2: ring[j], p3: ring[j + 1], uv1: uvCenter, uv2: capUv[j], uv3: capUv[j + 1] }
       );
     }
   } else if (obj.type === 'torus') {
-    const radialSeg = 14;
-    const tubularSeg = 10;
+    const radialSeg = 18;
+    const tubularSeg = 12;
     const R = 0.6;
     const tubeR = 0.22;
     const grid: Vec3[][] = [];
+    const uvGrid: Vec2[][] = [];
     for (let i = 0; i <= radialSeg; i++) {
       const u = (i * 2 * Math.PI) / radialSeg;
       grid[i] = [];
+      uvGrid[i] = [];
       for (let j = 0; j <= tubularSeg; j++) {
         const v = (j * 2 * Math.PI) / tubularSeg;
         const x = (R + tubeR * Math.cos(v)) * Math.cos(u);
         const y = (R + tubeR * Math.cos(v)) * Math.sin(u);
         const z = tubeR * Math.sin(v);
         grid[i][j] = transform(x, y, z);
+        uvGrid[i][j] = { u: i / radialSeg, v: j / tubularSeg };
       }
     }
     for (let i = 0; i < radialSeg; i++) {
       for (let j = 0; j < tubularSeg; j++) {
         rawTriangles.push(
-          { p1: grid[i][j], p2: grid[i + 1][j], p3: grid[i + 1][j + 1] },
-          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i][j + 1] }
+          { p1: grid[i][j], p2: grid[i + 1][j], p3: grid[i + 1][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j], uv3: uvGrid[i + 1][j + 1] },
+          { p1: grid[i][j], p2: grid[i + 1][j + 1], p3: grid[i][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j + 1], uv3: uvGrid[i][j + 1] }
         );
       }
     }
@@ -270,8 +337,9 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       ? obj.points
       : [[0, 0, 0], [0.2, 0.6, 0.1], [-0.1, 1.2, 0.3], [0.4, 1.7, 0.5]];
     const r = 0.15;
-    const segs = 8;
+    const segs = 10;
     const rings: Vec3[][] = [];
+    const uvGrid: Vec2[][] = [];
 
     for (let i = 0; i < pts.length; i++) {
       const curr = pts[i];
@@ -281,7 +349,6 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       const tlen = Math.hypot(tx, ty, tz) || 1;
       tx /= tlen; ty /= tlen; tz /= tlen;
 
-      // Build perpendicular basis
       const refX = Math.abs(tx) < 0.9 ? 1 : 0;
       const refY = Math.abs(tx) < 0.9 ? 0 : 1;
       let bx = ty * 0 - tz * refY;
@@ -295,6 +362,8 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       const nz = bx * ty - by * tx;
 
       rings[i] = [];
+      uvGrid[i] = [];
+      const vCoord = pts.length > 1 ? i / (pts.length - 1) : 0;
       for (let j = 0; j <= segs; j++) {
         const th = (j * 2 * Math.PI) / segs;
         const cosT = Math.cos(th) * r;
@@ -304,14 +373,15 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
           curr[1] + by * cosT + ny * sinT,
           curr[2] + bz * cosT + nz * sinT
         );
+        uvGrid[i][j] = { u: j / segs, v: vCoord };
       }
     }
 
     for (let i = 0; i < rings.length - 1; i++) {
       for (let j = 0; j < segs; j++) {
         rawTriangles.push(
-          { p1: rings[i][j], p2: rings[i + 1][j], p3: rings[i + 1][j + 1] },
-          { p1: rings[i][j], p2: rings[i + 1][j + 1], p3: rings[i][j + 1] }
+          { p1: rings[i][j], p2: rings[i + 1][j], p3: rings[i + 1][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j], uv3: uvGrid[i + 1][j + 1] },
+          { p1: rings[i][j], p2: rings[i + 1][j + 1], p3: rings[i][j + 1], uv1: uvGrid[i][j], uv2: uvGrid[i + 1][j + 1], uv3: uvGrid[i][j + 1] }
         );
       }
     }
@@ -322,12 +392,12 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       transform(-s, -s, s), transform(s, -s, s), transform(s, s, s), transform(-s, s, s),
     ];
     rawTriangles.push(
-      { p1: v[4], p2: v[5], p3: v[6] }, { p1: v[4], p2: v[6], p3: v[7] },
-      { p1: v[1], p2: v[0], p3: v[3] }, { p1: v[1], p2: v[3], p3: v[2] },
-      { p1: v[3], p2: v[7], p3: v[6] }, { p1: v[3], p2: v[6], p3: v[2] },
-      { p1: v[0], p2: v[1], p3: v[5] }, { p1: v[0], p2: v[5], p3: v[4] },
-      { p1: v[0], p2: v[4], p3: v[7] }, { p1: v[0], p2: v[7], p3: v[3] },
-      { p1: v[5], p2: v[1], p3: v[2] }, { p1: v[5], p2: v[2], p3: v[6] },
+      { p1: v[4], p2: v[5], p3: v[6], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[4], p2: v[6], p3: v[7], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[1], p2: v[0], p3: v[3], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[1], p2: v[3], p3: v[2], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[3], p2: v[7], p3: v[6], uv1: uv01, uv2: uv00, uv3: uv10 }, { p1: v[3], p2: v[6], p3: v[2], uv1: uv01, uv2: uv10, uv3: uv11 },
+      { p1: v[0], p2: v[1], p3: v[5], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[0], p2: v[5], p3: v[4], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[0], p2: v[4], p3: v[7], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[0], p2: v[7], p3: v[3], uv1: uv00, uv2: uv11, uv3: uv01 },
+      { p1: v[5], p2: v[1], p3: v[2], uv1: uv00, uv2: uv10, uv3: uv11 }, { p1: v[5], p2: v[2], p3: v[6], uv1: uv00, uv2: uv11, uv3: uv01 },
     );
   }
 
@@ -367,6 +437,9 @@ export function generateMeshTriangles(obj: Scene3DObject): Triangle3D[] {
       p1: tri.p1,
       p2: tri.p2,
       p3: tri.p3,
+      uv1: tri.uv1,
+      uv2: tri.uv2,
+      uv3: tri.uv3,
       color: litColor,
       wireframe: obj.wireframe,
       depth: avgDepth,
